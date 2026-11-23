@@ -9,10 +9,18 @@
     <style>
         body { font-family: 'Inter', system-ui, sans-serif; background-color: #0f172a; overflow: hidden; }
         #canvasContainer { position: relative; width: 100%; height: 100vh; }
-        .blink-active { animation: blink 0.5s infinite alternate; }
-        @keyframes blink {
-            0% { opacity: 0.2; }
-            100% { opacity: 1; filter: drop-shadow(0 0 8px currentColor); }
+        #drivingCanvas { display: block; touch-action: none; }
+        .indicator-on { border-color: rgb(245 158 11) !important; color: rgb(251 191 36) !important; filter: drop-shadow(0 0 8px currentColor); }
+        body.cam-exterior #steeringWheelContainer { visibility: hidden; }
+        #exteriorViewLabel {
+            background: rgba(15,23,42,0.82);
+            border: 1px solid rgba(100,116,139,0.45);
+            color: #e2e8f0;
+            border-radius: 999px;
+            padding: 4px 12px;
+            font-size: 12px;
+            font-weight: 700;
+            pointer-events: none;
         }
 
         /* === Mobile Touch Controls === */
@@ -61,7 +69,7 @@
         #keyboardHints { flex-shrink: 0; white-space: nowrap; }
 
         /* === Guidance / Camera Toggle Buttons === */
-        #guidanceToggleBtn, #cameraToggleBtn {
+        #guidanceToggleBtn, #cameraToggleBtn, #exteriorViewBtn, #orbitResetBtn {
             background: rgba(15,23,42,0.9);
             border: 1px solid rgba(100,116,139,0.5);
             color: #94a3b8;
@@ -75,7 +83,8 @@
             -webkit-tap-highlight-color: transparent;
             touch-action: manipulation;
         }
-        #guidanceToggleBtn:active, #cameraToggleBtn:active { transform: scale(0.94); }
+        #guidanceToggleBtn:active, #cameraToggleBtn:active,
+        #exteriorViewBtn:active, #orbitResetBtn:active { transform: scale(0.94); }
         #guidanceToggleBtn.guide-off { opacity: 0.4; }
 
         /* 純觸控裝置（手機橫向、平板）即使寬度 > 768px 也套用觸控佈局，
@@ -108,7 +117,7 @@
             #gameScore  { font-size: 1.4rem !important; margin-top: 0 !important; }
             #leftIndicatorBtn, #rightIndicatorBtn { padding: 7px !important; }
             #leftIndicatorBtn svg, #rightIndicatorBtn svg { width: 1.15rem !important; height: 1.15rem !important; }
-            #guidanceToggleBtn, #cameraToggleBtn { font-size: 10px; padding: 5px 8px; }
+            #guidanceToggleBtn, #cameraToggleBtn, #exteriorViewBtn, #orbitResetBtn { font-size: 10px; padding: 5px 8px; }
 
             /* --- 手機隱藏：方向盤（觸控鈕已替代）、桌機專屬元件 --- */
             #steeringWheelContainer { display: none !important; }
@@ -139,7 +148,7 @@
         @media (max-width: 374px) {
             #dashboardGrid { gap: 6px !important; padding: 0 4px !important; }
             #cockpitLeftPanel, #cockpitRightPanel { padding: 5px 6px !important; gap: 6px !important; }
-            #guidanceToggleBtn, #cameraToggleBtn { font-size: 9px; padding: 4px 5px; }
+            #guidanceToggleBtn, #cameraToggleBtn, #exteriorViewBtn, #orbitResetBtn { font-size: 9px; padding: 4px 5px; }
             #speedValue, #gameScore { font-size: 1.15rem !important; }
             .mobile-ctrl-btn { width: 50px !important; height: 50px !important; }
         }
@@ -208,6 +217,7 @@
             <div id="speedAlert" class="bg-amber-500 text-slate-950 font-bold px-6 py-2 rounded-full shadow-lg border border-amber-300 hidden">
                 🚨 超速！沖繩市區限速 40 km/h，持續超速將扣分！
             </div>
+            <div id="exteriorViewLabel" class="hidden">車外視角：車後追蹤</div>
         </div>
 
         <!-- Cockpit Dashboard Overlay (RHD Perspective) -->
@@ -281,6 +291,8 @@
                         <div class="flex gap-1"><kbd class="bg-slate-800 px-1 py-0.5 rounded text-slate-200">← →</kbd> 方向盤</div>
                         <div class="flex gap-1"><kbd class="bg-slate-800 px-1 py-0.5 rounded text-slate-200">Q / E</kbd> 方向燈</div>
                         <div class="flex gap-1"><kbd class="bg-slate-800 px-1 py-0.5 rounded text-slate-200">R</kbd> 重來本關</div>
+                        <div class="flex gap-1"><kbd class="bg-slate-800 px-1 py-0.5 rounded text-slate-200">C</kbd> 車外視角　<kbd class="bg-slate-800 px-1 py-0.5 rounded text-slate-200">X</kbd> 重置</div>
+                        <div class="flex gap-1">車外可拖曳旋轉、滾輪縮放</div>
                     </div>
 
                     <div class="h-12 w-px bg-slate-700"></div>
@@ -299,6 +311,8 @@
 
                     <!-- 視角切換按鈕（車內 / 車外）-->
                     <button id="cameraToggleBtn" onclick="toggleCameraView()" title="切換車內／車外視角">📷 車內</button>
+                    <button id="exteriorViewBtn" onclick="cycleExteriorView(1)" title="循環切換車外預設視角（C）" hidden>👁 車後追蹤</button>
+                    <button id="orbitResetBtn" onclick="resetExteriorView()" title="重置目前預設視角（X）" hidden>↺ 重置視角</button>
                 </div>
 
             </div>
@@ -361,6 +375,7 @@
             indicatorLatch: null,   // 本關曾打過的方向燈（自動回正後判定仍算有打）
             turnAccum: 0,           // 方向燈開啟後的累積轉角，用於自動回正
             indicatorTimer: 0,
+            indicatorLit: false,
             hasStopped: false,
             hasStarted: false,
             stopTimer: 0
@@ -375,8 +390,148 @@
         let pedestrian = null;
         let pedestrianDone = false;
 
-        // 視角模式：cockpit（車內第一人稱）/ chase（車外第三人稱）
+        // 視角模式：cockpit（車內第一人稱）/ chase（車外；可切換多種預設並拖曳微調）
+        const EXTERIOR_VIEWS = [
+            { id: 'chase',    name: '車後追蹤', az: 0,   el: 14, dist: 9.8,  lookY: 0.95, lookFwd: 1.6 },
+            { id: 'chaseFar', name: '車後遠距', az: 0,   el: 38, dist: 16.5, lookY: 1.0,  lookFwd: 1.5 },
+            { id: 'front34',  name: '前 3/4',  az: 145, el: 12, dist: 7.2,  lookY: 0.80, lookFwd: 0.15 },
+            { id: 'side',     name: '側邊',    az: 90,  el: 8,  dist: 6.8,  lookY: 0.85, lookFwd: 0 },
+            { id: 'top',      name: '俯瞰',    az: 0,   el: 80, dist: 11.5, lookY: 0.40, lookFwd: 0 }
+        ];
+        const ORBIT_EL_MIN = 5, ORBIT_EL_MAX = 85;
+        const ORBIT_DIST_MIN = 4.5, ORBIT_DIST_MAX = 24;
+        const ORBIT_RETURN_MS = 4000;
         let cameraMode = 'cockpit';
+        let exteriorViewIndex = 0;
+        const orbit = { dAz: 0, dEl: 0, dDist: 0 };
+        let orbitDrag = null;
+        let orbitPinch = null;
+        let orbitIdleAt = 0;
+        let orbitSnap = false;
+        const _orbitTarget = new THREE.Vector3();
+        const _orbitLook = new THREE.Vector3();
+
+        function currentExteriorView() {
+            return EXTERIOR_VIEWS[exteriorViewIndex];
+        }
+        function resetOrbitOffset() {
+            orbit.dAz = 0; orbit.dEl = 0; orbit.dDist = 0;
+            orbitIdleAt = 0;
+            orbitSnap = true;
+        }
+        function updateCameraUI() {
+            const ext = cameraMode !== 'cockpit';
+            document.body.classList.toggle('cam-exterior', ext);
+            const camBtn = document.getElementById('cameraToggleBtn');
+            if (camBtn) camBtn.textContent = ext ? '📷 車外' : '📷 車內';
+            const name = currentExteriorView().name;
+            const viewBtn = document.getElementById('exteriorViewBtn');
+            if (viewBtn) {
+                viewBtn.hidden = !ext;
+                viewBtn.textContent = '👁 ' + name;
+            }
+            const resetBtn = document.getElementById('orbitResetBtn');
+            if (resetBtn) resetBtn.hidden = !ext;
+            const label = document.getElementById('exteriorViewLabel');
+            if (label) {
+                label.classList.toggle('hidden', !ext);
+                label.textContent = '車外視角：' + name;
+            }
+        }
+        function applyExteriorVisibility() {
+            const ext = cameraMode !== 'cockpit';
+            if (playerHood) playerHood.visible = !ext;
+            if (playerCarMesh) playerCarMesh.visible = ext;
+            updateCameraUI();
+        }
+        // 循環切換車外預設視角。在車內按 C 或按鈕會先切到車外（保留目前預設），再按才循環。
+        function cycleExteriorView(delta) {
+            if (cameraMode === 'cockpit') {
+                cameraMode = 'chase';
+                orbitSnap = true;
+                applyExteriorVisibility();
+                return;
+            }
+            const step = delta == null ? 1 : delta;
+            exteriorViewIndex = (exteriorViewIndex + step + EXTERIOR_VIEWS.length) % EXTERIOR_VIEWS.length;
+            resetOrbitOffset();
+            updateCameraUI();
+        }
+        function resetExteriorView() {
+            if (cameraMode === 'cockpit') return;
+            resetOrbitOffset();
+            updateCameraUI();
+        }
+        function setupOrbitControls() {
+            const canvas = document.getElementById('drivingCanvas');
+            if (!canvas) return;
+            const pointers = new Map();
+            canvas.style.touchAction = 'none';
+
+            canvas.addEventListener('pointerdown', (e) => {
+                if (cameraMode === 'cockpit' || !isInitialized) return;
+                try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* 非真實指標（測試或某些觸控）可能無法 capture */ }
+                pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                if (pointers.size === 1) {
+                    orbitDrag = { x: e.clientX, y: e.clientY, dAz: orbit.dAz, dEl: orbit.dEl };
+                    orbitIdleAt = 0;
+                } else if (pointers.size === 2) {
+                    const pts = [...pointers.values()];
+                    orbitPinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), dDist: orbit.dDist };
+                    orbitDrag = null;
+                }
+                e.preventDefault();
+            }, { passive: false });
+
+            canvas.addEventListener('pointermove', (e) => {
+                if (!pointers.has(e.pointerId)) return;
+                pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                if (orbitPinch && pointers.size >= 2) {
+                    const pts = [...pointers.values()];
+                    const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+                    orbit.dDist = orbitPinch.dDist - (d - orbitPinch.dist) * 0.025;
+                    e.preventDefault();
+                    return;
+                }
+                if (orbitDrag) {
+                    const dx = e.clientX - orbitDrag.x;
+                    const dy = e.clientY - orbitDrag.y;
+                    orbit.dAz = orbitDrag.dAz - dx * 0.25;
+                    const view = currentExteriorView();
+                    const el = THREE.MathUtils.clamp(view.el + orbitDrag.dEl + dy * 0.18, ORBIT_EL_MIN, ORBIT_EL_MAX);
+                    orbit.dEl = el - view.el;
+                    e.preventDefault();
+                }
+            }, { passive: false });
+
+            const endPtr = (e) => {
+                pointers.delete(e.pointerId);
+                if (pointers.size < 2) orbitPinch = null;
+                if (pointers.size === 0) {
+                    orbitDrag = null;
+                    orbitIdleAt = performance.now();
+                } else if (pointers.size === 1) {
+                    const p = [...pointers.values()][0];
+                    orbitDrag = { x: p.x, y: p.y, dAz: orbit.dAz, dEl: orbit.dEl };
+                }
+            };
+            canvas.addEventListener('pointerup', endPtr);
+            canvas.addEventListener('pointercancel', endPtr);
+            canvas.addEventListener('pointerleave', (e) => {
+                if (pointers.has(e.pointerId) && e.pointerType !== 'mouse') endPtr(e);
+            });
+
+            canvas.addEventListener('wheel', (e) => {
+                if (cameraMode === 'cockpit' || !isInitialized) return;
+                e.preventDefault();
+                const view = currentExteriorView();
+                const step = Math.sign(e.deltaY) * Math.min(1.2, Math.max(0.25, Math.abs(e.deltaY) / 80));
+                const dist = THREE.MathUtils.clamp(view.dist + orbit.dDist + step, ORBIT_DIST_MIN, ORBIT_DIST_MAX);
+                orbit.dDist = dist - view.dist;
+                orbitIdleAt = performance.now();
+            }, { passive: false });
+        }
+
         let playerCarMesh = null;
 
         // Scoring & Scenario states
@@ -1478,13 +1633,16 @@
         }
 
 
-        // ===== 紅色 Mazda CX-5 風格玩家車（全程序化幾何，無外部模型、無品牌商標） =====
-        // 尺寸參考實車約 4.55m × 1.84m × 1.68m、軸距 2.70m；原點在地面、車頭朝 local +Z
+        // ===== 紅色第二代 Mazda CX-5（KF，2017–）風格玩家車（全程序化幾何，無外部模型、無品牌商標） =====
+        // 尺寸依原廠規格：4,550 × 1,840 × 1,680 mm、軸距 2,700 mm、輪距 1,595 mm（19 吋輪高 1,680 mm）
+        // 原點在地面幾何中心、車頭朝 local +Z。前懸約 0.96 m、後懸約 0.89 m。
         const CX5 = {
             halfW: 0.92,
-            wheelR: 0.36,
+            wheelR: 0.365,
             wheelX: 0.80,
-            wheelZ: [1.38, -1.32],
+            wheelZ: [1.315, -1.385],
+            frontZ: 2.275,
+            rearZ: -2.275,
             paint: 0x991a20,     // 魂動紅（金屬紅，clearcoat）
             steerMax: 0.55       // 前輪最大視覺轉角（rad），對應 car.steering ±0.07
         };
@@ -1515,7 +1673,7 @@
         // 非索引幾何的平滑法線：同位置頂點、夾角小於 creaseDeg 的面法線取平均（保留稜線、消除大面上的三角形斜紋）
         function cx5SmoothNormals(geo, creaseDeg) {
             const p = geo.attributes.position, n = p.count;
-            const fN = new Float32Array(n), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+            const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
             const faceN = [];
             for (let i = 0; i < n; i += 3) {
                 a.fromBufferAttribute(p, i); b.fromBufferAttribute(p, i + 1); c.fromBufferAttribute(p, i + 2);
@@ -1546,32 +1704,40 @@
         }
         const cx5Clamp01 = (v) => Math.max(0, Math.min(1, v));
         const cx5BodyTaper = (y, z) => {
-            let f = 1 - 0.05 * cx5Clamp01((y - 0.85) / 0.23);          // 肩線內收
-            f *= 1 - 0.03 * cx5Clamp01((0.45 - y) / 0.15);              // 下緣內收
-            if (z > 1.7) f *= 1 - 0.07 * Math.pow(cx5Clamp01((z - 1.7) / 0.6), 2);   // 車頭收窄
-            if (z < -1.9) f *= 1 - 0.05 * Math.pow(cx5Clamp01((-1.9 - z) / 0.4), 2); // 車尾收窄
+            let f = 1 - 0.045 * cx5Clamp01((y - 0.88) / 0.22);          // 肩線內收
+            f *= 1 - 0.03 * cx5Clamp01((0.42 - y) / 0.14);               // 下緣內收
+            if (z > 1.55) f *= 1 - 0.11 * Math.pow(cx5Clamp01((z - 1.55) / 0.72), 1.6);   // 車頭收窄、圓角
+            if (z < -1.75) f *= 1 - 0.07 * Math.pow(cx5Clamp01((-1.75 - z) / 0.52), 2); // 車尾收窄
             return f;
         };
-        const cx5CabinTaper = (y) => 1 - 0.13 * cx5Clamp01((y - 1.06) / 0.56);  // 座艙 tumblehome
+        const cx5CabinTaper = (y) => 1 - 0.14 * cx5Clamp01((y - 1.08) / 0.58);  // 座艙 tumblehome
 
-        // 下車身（含輪拱缺口）與引擎蓋輪廓
+        // 下車身（含輪拱缺口）與引擎蓋輪廓：對齊第二代 CX-5 側視比例
         function cx5LowerProfile() {
-            const pts = [[2.2, 0.30], [2.275, 0.40], [2.285, 0.62], [2.27, 0.80], [2.17, 0.90], [2.02, 0.95],
-                [1.5, 1.01], [0.95, 1.06], [-2.0, 1.08], [-2.2, 1.06], [-2.27, 0.96], [-2.285, 0.62],
-                [-2.26, 0.42], [-2.17, 0.32]];
-            const R = 0.45, cy = 0.36;
+            const pts = [
+                [2.08, 0.26], [2.20, 0.32], [2.26, 0.40], [2.275, 0.52], [2.26, 0.64],
+                [2.18, 0.76], [2.06, 0.86], [1.88, 0.94], [1.50, 1.01], [1.15, 1.06], [0.96, 1.08],
+                [-1.65, 1.10], [-1.88, 1.07], [-2.05, 0.98], [-2.18, 0.84],
+                [-2.25, 0.66], [-2.275, 0.48], [-2.24, 0.34], [-2.12, 0.26]
+            ];
+            const R = 0.46, cy = 0.365;
             [CX5.wheelZ[1], CX5.wheelZ[0]].forEach((wz) => {
-                pts.push([wz - R, 0.30]);
+                pts.push([wz - R, 0.28]);
                 for (let k = 0; k <= 10; k++) {
                     const t = Math.PI - (k / 10) * Math.PI;
                     pts.push([wz + R * Math.cos(t), cy + R * Math.sin(t)]);
                 }
-                pts.push([wz + R, 0.30]);
+                pts.push([wz + R, 0.28]);
             });
             return pts;
         }
-        const CX5_CABIN = [[1.0, 1.04], [-0.08, 1.57], [-0.3, 1.60], [-1.45, 1.62], [-1.9, 1.56], [-2.2, 1.12], [-2.2, 1.04]];
-        const CX5_CABIN_HALF = 0.83;
+        // 座艙：較直立的前擋（水平夾角約 38°）與略斜的後擋，屋頂微拱，對齊實車側視
+        const CX5_CABIN = [
+            [0.96, 1.08], [0.30, 1.628], [0.08, 1.655], [-0.50, 1.668],
+            [-1.05, 1.660], [-1.18, 1.648], [-1.22, 1.620],
+            [-1.70, 1.20], [-1.82, 1.08]
+        ];
+        const CX5_CABIN_HALF = 0.835;
 
         // 以四個角點建立一片薄玻璃（兩面可見）
         function cx5Quad(a, b, c, d) {
@@ -1598,24 +1764,27 @@
             cx5PlateTex.encoding = THREE.sRGBEncoding;
             return cx5PlateTex;
         }
-        // 水箱罩網格紋理（黑色菱形網格）
+        // 水箱罩網格紋理（黑色菱形網格，較密以接近實車方格／菱形罩）
         function cx5GrilleTexture() {
             const c = document.createElement('canvas');
-            c.width = c.height = 64;
+            c.width = c.height = 128;
             const g = c.getContext('2d');
-            g.fillStyle = '#0b0d10'; g.fillRect(0, 0, 64, 64);
-            g.strokeStyle = '#3a3f46'; g.lineWidth = 3;
+            g.fillStyle = '#0a0c0f'; g.fillRect(0, 0, 128, 128);
+            g.strokeStyle = '#3e444c'; g.lineWidth = 3;
+            const step = 16;
             g.beginPath();
-            g.moveTo(0, 32); g.lineTo(32, 0); g.lineTo(64, 32); g.lineTo(32, 64); g.closePath();
-            g.moveTo(-32, 32); g.lineTo(0, 64); g.moveTo(32, 64); g.lineTo(64, 96);
+            for (let x = -128; x <= 256; x += step) {
+                g.moveTo(x, 0); g.lineTo(x + 128, 128);
+                g.moveTo(x, 128); g.lineTo(x + 128, 0);
+            }
             g.stroke();
             const t = new THREE.CanvasTexture(c);
             t.wrapS = t.wrapT = THREE.RepeatWrapping;
-            t.repeat.set(14, 6);
+            t.repeat.set(3, 2);
             t.encoding = THREE.sRGBEncoding;
+            t.anisotropy = 4;
             return t;
         }
-
         function cx5Materials() {
             return {
                 paint: new THREE.MeshPhysicalMaterial({ color: CX5.paint, metalness: 0.25, roughness: 0.38, clearcoat: 0.8, clearcoatRoughness: 0.12 }),
@@ -1635,35 +1804,71 @@
                 grille: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0.3, map: cx5GrilleTexture() })
             };
         }
+        function cx5SignalMat() {
+            return new THREE.MeshStandardMaterial({
+                color: 0x8a5a18, roughness: 0.45, metalness: 0.15,
+                emissive: 0x000000, emissiveIntensity: 0
+            });
+        }
+        function setCx5SignalMats(meshes, on) {
+            (meshes || []).forEach((mesh) => {
+                const m = mesh.material;
+                if (on) {
+                    m.emissive.setHex(0xff6a00);
+                    m.emissiveIntensity = 2.4;
+                    m.color.setHex(0xffb040);
+                } else {
+                    m.emissive.setHex(0x000000);
+                    m.emissiveIntensity = 0;
+                    m.color.setHex(0x8a5a18);
+                }
+            });
+        }
+        function updateCx5Signals() {
+            const onL = car.indicator === 'left' && !!car.indicatorLit;
+            const onR = car.indicator === 'right' && !!car.indicatorLit;
+            const ud = playerCarMesh && playerCarMesh.userData;
+            if (ud) {
+                setCx5SignalMats(ud.sigLeft, onL);
+                setCx5SignalMats(ud.sigRight, onR);
+            }
+            const hd = playerHood && playerHood.userData;
+            if (hd) {
+                setCx5SignalMats(hd.sigLeft, onL);
+                setCx5SignalMats(hd.sigRight, onR);
+            }
+        }
 
         // 車外視角用完整車體
         function createCx5Car() {
             const group = new THREE.Group();
             const M = cx5Materials();
             const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+            const sigLParts = [], sigRParts = [];
+            const addSig = (sd, part) => { (sd < 0 ? sigLParts : sigRParts).push(part); };
 
             // --- 車漆件：下車身 + 座艙 + 後照鏡蓋 + 尾翼（合併成一個 mesh）
             const lower = cx5Taper(cx5Extrude(cx5LowerProfile(), CX5.halfW * 2, 0.04), cx5BodyTaper);
             const cabin = cx5Taper(cx5Extrude(CX5_CABIN, CX5_CABIN_HALF * 2, 0.03), cx5CabinTaper);
-            const paintParts = [lower, cabin, gfxPart(box(1.3, 0.04, 0.24), 0, 1.585, -1.9, 0.12)];
-            [-1, 1].forEach((sd) => paintParts.push(gfxPart(box(0.13, 0.13, 0.22), sd * 1.0, 1.16, 0.74, 0, sd * 0.15)));
+            const paintParts = [lower, cabin, gfxPart(box(1.18, 0.03, 0.16), 0, 1.652, -1.18, 0.10)];
+            [-1, 1].forEach((sd) => paintParts.push(gfxPart(box(0.14, 0.12, 0.24), sd * 1.02, 1.15, 0.82, 0, sd * 0.18)));
             const paint = new THREE.Mesh(gfxMerge(paintParts), M.paint);
             group.add(paint);
 
             // --- 玻璃：前擋、後擋、兩側車窗
             const glassParts = [];
-            const fw = (y) => 0.80 * cx5CabinTaper(y);
-            const wsA = [0.929, 1.075], wsB = [-0.049, 1.555];   // 位於座艙前斜面上
-            const wsN = [0.008 * 0.441, 0.008 * 0.898];
+            const fw = (y) => 0.805 * cx5CabinTaper(y);
+            const wsA = [0.90, 1.12], wsB = [0.32, 1.615];
+            const wsN = [0.008 * 0.62, 0.008 * 0.78];
             glassParts.push(cx5Quad(
                 [-fw(wsA[1]), wsA[1] + wsN[1], wsA[0] + wsN[0]], [fw(wsA[1]), wsA[1] + wsN[1], wsA[0] + wsN[0]],
                 [fw(wsB[1]) - 0.03, wsB[1] + wsN[1], wsB[0] + wsN[0]], [-fw(wsB[1]) + 0.03, wsB[1] + wsN[1], wsB[0] + wsN[0]]));
-            const rwA = [-1.92, 1.52], rwB = [-2.16, 1.19], rwN = [-0.009 * 0.83, 0.009 * 0.56];
+            const rwA = [-1.24, 1.60], rwB = [-1.68, 1.24], rwN = [-0.009 * 0.62, 0.009 * 0.78];
             glassParts.push(cx5Quad(
-                [-fw(rwA[1]) + 0.12, rwA[1] + rwN[1], rwA[0] + rwN[0]], [fw(rwA[1]) - 0.12, rwA[1] + rwN[1], rwA[0] + rwN[0]],
-                [fw(rwB[1]) - 0.1, rwB[1] + rwN[1], rwB[0] + rwN[0]], [-fw(rwB[1]) + 0.1, rwB[1] + rwN[1], rwB[0] + rwN[0]]));
+                [-fw(rwA[1]) + 0.10, rwA[1] + rwN[1], rwA[0] + rwN[0]], [fw(rwA[1]) - 0.10, rwA[1] + rwN[1], rwA[0] + rwN[0]],
+                [fw(rwB[1]) - 0.08, rwB[1] + rwN[1], rwB[0] + rwN[0]], [-fw(rwB[1]) + 0.08, rwB[1] + rwN[1], rwB[0] + rwN[0]]));
             const dlo = new THREE.Shape();
-            [[0.78, 1.12], [-0.04, 1.52], [-1.42, 1.55], [-1.84, 1.49], [-2.0, 1.33], [-1.92, 1.12]].forEach(([z, y], i) => {
+            [[0.72, 1.16], [0.26, 1.57], [-1.08, 1.59], [-1.18, 1.56], [-1.62, 1.24], [-1.52, 1.16]].forEach(([z, y], i) => {
                 if (i === 0) dlo.moveTo(z, y); else dlo.lineTo(z, y);
             });
             [-1, 1].forEach((sd) => {
@@ -1674,102 +1879,113 @@
             });
             group.add(new THREE.Mesh(gfxMerge(glassParts), M.glass));
 
-            // --- 黑色塑料件：輪拱飾板、側裙、前後保險桿下緣、B 柱、後照鏡座、進氣口
+            // --- 黑色塑料件：輪拱包圍、側裙、保險桿下緣、B／C 柱、後照鏡座、進氣口、天線
             const blackParts = [];
-            const arch = new THREE.TorusGeometry(0.47, 0.05, 6, gfxSeg(18), Math.PI);
+            const arch = new THREE.TorusGeometry(0.48, 0.055, 6, gfxSeg(20), Math.PI);
             arch.rotateY(Math.PI / 2);
-            CX5.wheelZ.forEach((wz) => [-1, 1].forEach((sd) => blackParts.push(gfxPart(arch, sd * 0.905, 0.36, wz, 0, 0, 0, 0.6, 1, 1))));
-            // 輪拱內襯（黑色半圓筒，遮住輪拱內側的車漆面）
-            const liner = new THREE.CylinderGeometry(0.44, 0.44, 1.76, gfxSeg(16), 1, true, 0, Math.PI);
+            CX5.wheelZ.forEach((wz) => [-1, 1].forEach((sd) => blackParts.push(gfxPart(arch, sd * 0.91, 0.365, wz, 0, 0, 0, 0.62, 1, 1))));
+            const liner = new THREE.CylinderGeometry(0.455, 0.455, 1.78, gfxSeg(16), 1, true, 0, Math.PI);
             liner.rotateZ(Math.PI / 2);
-            CX5.wheelZ.forEach((wz) => blackParts.push(gfxPart(liner, 0, 0.36, wz)));
+            CX5.wheelZ.forEach((wz) => blackParts.push(gfxPart(liner, 0, 0.365, wz)));
             [-1, 1].forEach((sd) => {
-                blackParts.push(gfxPart(box(0.05, 0.13, 1.78), sd * 0.9, 0.37, 0.03));                 // 側裙
-                blackParts.push(gfxPart(box(0.035, 0.42, 0.09), sd * (CX5_CABIN_HALF * cx5CabinTaper(1.32) + 0.008), 1.32, -0.48)); // B 柱
-                blackParts.push(gfxPart(box(0.1, 0.07, 0.12), sd * 0.9, 1.11, 0.76));                 // 後照鏡座
-                blackParts.push(gfxPart(box(0.07, 0.11, 0.035), sd * 1.0, 1.16, 0.865, 0, sd * 0.15)); // 鏡面
-                blackParts.push(gfxPart(box(0.16, 0.13, 0.05), sd * 0.66, 0.5, 2.268));              // 前保險桿兩側導風口
+                blackParts.push(gfxPart(box(0.055, 0.13, 1.72), sd * 0.905, 0.36, -0.03));
+                blackParts.push(gfxPart(box(0.035, 0.40, 0.09), sd * (CX5_CABIN_HALF * cx5CabinTaper(1.36) + 0.008), 1.36, -0.22));
+                blackParts.push(gfxPart(box(0.04, 0.36, 0.16), sd * (CX5_CABIN_HALF * cx5CabinTaper(1.38) + 0.004), 1.38, -1.28, 0, 0, sd * -0.35));
+                blackParts.push(gfxPart(box(0.1, 0.07, 0.12), sd * 0.92, 1.11, 0.84));
+                blackParts.push(gfxPart(box(0.07, 0.11, 0.035), sd * 1.02, 1.15, 0.95, 0, sd * 0.18));
+                blackParts.push(gfxPart(box(0.18, 0.12, 0.05), sd * 0.68, 0.48, 2.255));
             });
-            blackParts.push(gfxPart(box(1.66, 0.12, 0.1), 0, 0.33, 2.21));     // 前下緣
-            blackParts.push(gfxPart(box(1.06, 0.09, 0.06), 0, 0.42, 2.26));    // 前下進氣口
-            blackParts.push(gfxPart(box(1.74, 0.17, 0.1), 0, 0.38, -2.24));    // 後保險桿下緣
+            blackParts.push(gfxPart(box(1.66, 0.12, 0.1), 0, 0.32, 2.20));
+            blackParts.push(gfxPart(box(1.08, 0.10, 0.06), 0, 0.42, 2.255));
+            blackParts.push(gfxPart(box(1.74, 0.16, 0.1), 0, 0.36, -2.22));
+            const fin = new THREE.ConeGeometry(0.03, 0.14, 6);
+            blackParts.push(gfxPart(fin, 0.22, 1.72, -1.05, 0.15, 0, 0.4));
             group.add(new THREE.Mesh(gfxMerge(blackParts), M.black));
 
-            // --- 鉻／銀色件：水箱罩鉻邊、窗框下緣鉻條、車門下緣鉻飾、門把、車頂架、護板、排氣尾管、無字圓標
-            const grilleShapePts = [[-0.5, 0.79], [0.5, 0.79], [0.47, 0.6], [0.3, 0.465], [-0.3, 0.465], [-0.47, 0.6]];
+            // --- 鉻／銀色件：水箱罩鉻邊與翼形飾條、完整窗框、門把、車頂架、護板、排氣、無字圓標
+            const grilleShapePts = [[-0.46, 0.86], [0.46, 0.86], [0.42, 0.68], [0.22, 0.52], [-0.22, 0.52], [-0.42, 0.68]];
             const mkShape = (pts, s, cy) => {
                 const sh = new THREE.Shape();
                 pts.forEach(([x, y], i) => { const px = x * s, py = cy + (y - cy) * s; if (i === 0) sh.moveTo(px, py); else sh.lineTo(px, py); });
                 return sh;
             };
-            const ring = mkShape(grilleShapePts, 1.06, 0.63);
-            ring.holes.push(mkShape(grilleShapePts, 1.0, 0.63));
+            const ring = mkShape(grilleShapePts, 1.06, 0.69);
+            ring.holes.push(mkShape(grilleShapePts, 1.0, 0.69));
             const chromeParts = [];
             const ringGeo = new THREE.ExtrudeGeometry(ring, { depth: 0.018, bevelEnabled: false });
-            chromeParts.push(gfxPart(ringGeo, 0, 0, 2.284));
-            chromeParts.push(gfxPart(new THREE.TorusGeometry(0.06, 0.009, 6, gfxSeg(24)), 0, 0.64, 2.3));
+            chromeParts.push(gfxPart(ringGeo, 0, 0, 2.268));
+            chromeParts.push(gfxPart(new THREE.TorusGeometry(0.055, 0.009, 6, gfxSeg(24)), 0, 0.70, 2.29));
             [-1, 1].forEach((sd) => {
-                const beltX = sd * (CX5_CABIN_HALF * cx5CabinTaper(1.11) + 0.012);
-                chromeParts.push(gfxPart(box(0.012, 0.022, 2.78), beltX, 1.11, -0.52));          // 窗框下緣
-                chromeParts.push(gfxPart(box(0.012, 0.025, 1.5), sd * 0.935, 0.47, 0.05));       // 車門下緣鉻飾
-                [0.28, -0.82].forEach((hz) => chromeParts.push(gfxPart(box(0.02, 0.03, 0.17), sd * 0.9, 0.95, hz))); // 門把
+                // 銀色翼形飾條：由水箱罩上緣向外延伸，銜接頭燈內側
+                chromeParts.push(gfxPart(box(0.46, 0.02, 0.045), sd * 0.58, 0.84, 2.24, 0, sd * 0.32, 0));
+                const beltX = sd * (CX5_CABIN_HALF * cx5CabinTaper(1.155) + 0.012);
+                chromeParts.push(gfxPart(box(0.012, 0.018, 2.28), beltX, 1.155, -0.42));
+                chromeParts.push(gfxPart(box(0.012, 0.42, 0.016), beltX, 1.36, 0.48, -0.68, 0, 0));
+                chromeParts.push(gfxPart(box(0.012, 0.016, 1.55), beltX, 1.585, -0.46));
+                chromeParts.push(gfxPart(box(0.012, 0.36, 0.016), beltX, 1.36, -1.48, 0.55, 0, 0));
+                chromeParts.push(gfxPart(box(0.012, 0.022, 1.55), sd * 0.935, 0.48, 0.02));
+                [0.35, -0.70].forEach((hz) => chromeParts.push(gfxPart(box(0.02, 0.03, 0.16), sd * 0.905, 0.96, hz)));
             });
             group.add(new THREE.Mesh(gfxMerge(chromeParts), M.chrome));
 
             const silverParts = [];
             [-1, 1].forEach((sd) => {
-                silverParts.push(gfxPart(box(0.045, 0.035, 1.55), sd * 0.6, 1.645, -0.85));     // 車頂架
-                [-0.12, -1.6].forEach((lz) => silverParts.push(gfxPart(box(0.05, 0.06, 0.08), sd * 0.6, 1.615, lz)));
+                silverParts.push(gfxPart(box(0.045, 0.032, 1.25), sd * 0.58, 1.688, -0.52));
+                [-0.02, -1.05].forEach((lz) => silverParts.push(gfxPart(box(0.05, 0.055, 0.08), sd * 0.58, 1.66, lz)));
             });
-            silverParts.push(gfxPart(box(0.9, 0.045, 0.07), 0, 0.29, 2.2));                     // 前護板（雙色下護板）
-            silverParts.push(gfxPart(box(0.9, 0.045, 0.07), 0, 0.29, -2.22));                    // 後護板
-            const pipe = new THREE.CylinderGeometry(0.045, 0.045, 0.1, gfxSeg(16));
+            silverParts.push(gfxPart(box(0.95, 0.045, 0.08), 0, 0.275, 2.20));
+            silverParts.push(gfxPart(box(0.95, 0.045, 0.08), 0, 0.275, -2.22));
+            const pipe = new THREE.CylinderGeometry(0.042, 0.048, 0.11, gfxSeg(16));
             pipe.rotateX(Math.PI / 2);
-            [-0.55, 0.55].forEach((ex) => silverParts.push(gfxPart(pipe, ex, 0.33, -2.29)));
+            [-0.52, 0.52].forEach((ex) => silverParts.push(gfxPart(pipe, ex, 0.31, -2.28)));
             group.add(new THREE.Mesh(gfxMerge(silverParts), M.silver));
 
             // --- 水箱罩網格
-            const grilleGeo = new THREE.ShapeGeometry(mkShape(grilleShapePts, 1.0, 0.63));
+            const grilleGeo = new THREE.ShapeGeometry(mkShape(grilleShapePts, 1.0, 0.69));
             const grille = new THREE.Mesh(grilleGeo, M.grille);
-            grille.position.z = 2.291;
+            grille.position.z = 2.275;
             group.add(grille);
 
-            // --- 頭燈：細長燈殼 + LED 燈條 + C 形日行燈（沿車頭斜面擺放）
+            // --- 頭燈：細長、沿翼子板後掠，含 LED 投射燈與上緣日行燈
             const housingParts = [], ledParts = [], drlParts = [];
-            // 車頭斜面：z + y = 3.07，法線 (y, z) = (0.707, 0.707)；off = 沿法線外推距離
-            const onSlope = (y, off) => [y + off * 0.7071, 3.07 - y + off * 0.7071];
             [-1, 1].forEach((sd) => {
-                const hx = sd * 0.655, rz = sd * 0.1, R = [-Math.PI / 4, 0, rz];
-                const at = (x, y, off, w, h, list) => { const [py, pz] = onSlope(y, off); list.push(gfxPart(box(w, h, 0.012), x, py, pz, ...R)); };
-                const [hy, hz] = onSlope(0.835, 0);
-                housingParts.push(gfxPart(box(0.36, 0.085, 0.05), hx, hy, hz, ...R));
-                at(hx - sd * 0.04, 0.838, 0.03, 0.2, 0.026, ledParts);           // LED 投射燈條
-                at(hx, 0.808, 0.032, 0.33, 0.012, drlParts);                      // C 形日行燈：下緣
-                at(hx + sd * 0.01, 0.866, 0.032, 0.3, 0.012, drlParts);           // C 形日行燈：上緣
-                at(hx + sd * 0.162, 0.84, 0.032, 0.014, 0.06, drlParts);          // C 形日行燈：外側
+                const yaw = sd * 0.42, pitch = -0.12;
+                housingParts.push(gfxPart(box(0.58, 0.10, 0.10), sd * 0.70, 0.79, 2.16, pitch, yaw, 0));
+                ledParts.push(gfxPart(box(0.18, 0.048, 0.04), sd * 0.50, 0.792, 2.22, pitch, yaw, 0));
+                drlParts.push(gfxPart(box(0.50, 0.014, 0.03), sd * 0.70, 0.832, 2.20, pitch, yaw, 0));
+                drlParts.push(gfxPart(box(0.014, 0.06, 0.03), sd * 0.96, 0.80, 2.08, pitch, yaw, 0));
+                addSig(sd, gfxPart(box(0.10, 0.036, 0.05), sd * 0.95, 0.762, 2.08, pitch, yaw, 0));
             });
             group.add(new THREE.Mesh(gfxMerge(housingParts), M.lampHousing));
             group.add(new THREE.Mesh(gfxMerge(ledParts), M.led));
             group.add(new THREE.Mesh(gfxMerge(drlParts), M.drl));
 
-            // --- 後燈：橫向細長燈 + 側面包覆 + 內圈亮環
+            // --- 後燈：橫向 L 形＋側面包覆＋內圈亮環；外側為方向燈
             const tailParts = [], tailInnerParts = [];
             [-1, 1].forEach((sd) => {
-                tailParts.push(gfxPart(box(0.42, 0.075, 0.04), sd * 0.635, 0.895, -2.272));
-                tailParts.push(gfxPart(box(0.03, 0.07, 0.22), sd * 0.9, 0.895, -2.15));
-                tailInnerParts.push(gfxPart(box(0.3, 0.018, 0.02), sd * 0.66, 0.895, -2.295));
-                tailInnerParts.push(gfxPart(box(0.018, 0.05, 0.02), sd * 0.8, 0.895, -2.295));
+                tailParts.push(gfxPart(box(0.44, 0.085, 0.05), sd * 0.62, 0.90, -2.250));
+                tailParts.push(gfxPart(box(0.04, 0.085, 0.26), sd * 0.90, 0.90, -2.13));
+                tailInnerParts.push(gfxPart(box(0.28, 0.02, 0.025), sd * 0.58, 0.90, -2.278));
+                tailInnerParts.push(gfxPart(box(0.02, 0.05, 0.025), sd * 0.80, 0.90, -2.278));
+                addSig(sd, gfxPart(box(0.10, 0.055, 0.04), sd * 0.86, 0.86, -2.252));
+                addSig(sd, gfxPart(box(0.03, 0.055, 0.14), sd * 0.905, 0.86, -2.16));
+                addSig(sd, gfxPart(box(0.03, 0.022, 0.06), sd * 1.08, 1.15, 0.90));
             });
             group.add(new THREE.Mesh(gfxMerge(tailParts), M.tail));
             group.add(new THREE.Mesh(gfxMerge(tailInnerParts), M.tailInner));
 
+            const sigLeft = new THREE.Mesh(gfxMerge(sigLParts), cx5SignalMat());
+            const sigRight = new THREE.Mesh(gfxMerge(sigRParts), cx5SignalMat());
+            group.add(sigLeft);
+            group.add(sigRight);
+
             // --- 車牌（前、後）
             const plateGeo = new THREE.PlaneGeometry(0.33, 0.165);
             const plateF = new THREE.Mesh(plateGeo, M.plate);
-            plateF.position.set(0, 0.42, 2.312);
+            plateF.position.set(0, 0.40, 2.30);
             group.add(plateF);
             const plateR = new THREE.Mesh(plateGeo, M.plate);
-            plateR.position.set(0, 0.74, -2.298);
+            plateR.position.set(0, 0.70, -2.285);
             plateR.rotation.y = Math.PI;
             group.add(plateR);
 
@@ -1811,6 +2027,8 @@
             });
             group.userData.wheels = wheels;
             group.userData.frontPivots = frontPivots;
+            group.userData.sigLeft = [sigLeft];
+            group.userData.sigRight = [sigRight];
             return group;
         }
 
@@ -1829,43 +2047,57 @@
                 }
             }
             cx5LastPos = { x: car.position.x, z: car.position.z };
+            updateCx5Signals();
         }
 
 
-        // 玩家第一人稱：CX-5 長引擎蓋（含兩側翼子板稜線）、儀表台、A 柱；位姿於 update3DCamera 逐幀同步
+        // 玩家第一人稱：CX-5 長引擎蓋（含兩側翼子板稜線）、儀表台、A 柱、儀表方向燈；位姿於 update3DCamera 逐幀同步
         let playerHood = null;
         function createPlayerHood() {
             const group = new THREE.Group();
             const M = cx5Materials();
             const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
 
-            // 引擎蓋（同車外輪廓前段，含車頭收窄）
             const hoodGeo = cx5Taper(cx5Extrude(
-                [[0.9, 0.98], [0.95, 1.06], [1.5, 1.01], [2.02, 0.95], [2.17, 0.9], [2.27, 0.8], [2.27, 0.7], [0.9, 0.7]],
+                [[0.90, 0.98], [0.96, 1.08], [1.20, 1.06], [1.70, 1.01], [2.08, 0.94], [2.20, 0.86], [2.20, 0.70], [0.90, 0.70]],
                 CX5.halfW * 2, 0.04), cx5BodyTaper);
             const hoodParts = [hoodGeo];
-            // 翼子板稜線（引擎蓋兩側略隆起，順著引擎蓋前傾）
-            [-1, 1].forEach((sd) => hoodParts.push(gfxPart(box(0.2, 0.035, 1.05), sd * 0.7, 1.03, 1.5, 0.11)));
+            [-1, 1].forEach((sd) => hoodParts.push(gfxPart(box(0.2, 0.035, 1.05), sd * 0.7, 1.04, 1.45, 0.10)));
             group.add(new THREE.Mesh(gfxMerge(hoodParts), M.hoodPaint));
 
-            // 儀表台（深色軟質）＋ 前擋下緣深色飾條
             const dashParts = [
-                gfxPart(box(1.8, 0.2, 0.5), 0, 1.0, 0.72),
-                gfxPart(box(1.7, 0.03, 0.12), 0, 1.085, 0.95)
+                gfxPart(box(1.8, 0.2, 0.5), 0, 1.0, 0.62),
+                gfxPart(box(1.7, 0.03, 0.12), 0, 1.09, 0.88)
             ];
-            // A 柱：由前擋下緣斜向上到車頂前緣（內側深灰飾板）。攝影機在車寬 0.6m 處，A 柱略往外放，
-            // 讓它落在畫面右側約 20～35°，不擋前方路口與號誌
-            const aBase = [1.3, 1.1], aTop = [0.3, 1.66];
+            // A 柱：對齊新的前擋斜率。攝影機在車寬 0.6 m 處，A 柱略往外放，不擋前方路口與號誌
+            const aBase = [0.96, 1.12], aTop = [0.32, 1.64];
             const aLen = Math.hypot(aBase[0] - aTop[0], aTop[1] - aBase[1]);
             [-1, 1].forEach((sd) => {
                 dashParts.push(gfxPart(box(0.05, aLen, 0.06), sd * 1.08, (aBase[1] + aTop[1]) / 2, (aBase[0] + aTop[0]) / 2,
                     -Math.atan2(aBase[0] - aTop[0], aTop[1] - aBase[1]), 0, 0));
-                dashParts.push(gfxPart(box(0.32, 0.07, 1.0), sd * 1.0, 1.07, 0.85));   // 車門上緣（A 柱落點）
+                dashParts.push(gfxPart(box(0.32, 0.07, 0.8), sd * 1.0, 1.08, 0.70));
             });
             group.add(new THREE.Mesh(gfxMerge(dashParts), M.interior));
+
+            // 儀表方向燈（右駕儀表台，位於駕駛前方），與車外方向燈同步閃爍
+            const mkArrow = (dir) => {
+                const sh = new THREE.Shape();
+                sh.moveTo(0, 0.055); sh.lineTo(-0.045, -0.028); sh.lineTo(-0.018, -0.028);
+                sh.lineTo(-0.018, -0.05); sh.lineTo(0.018, -0.05); sh.lineTo(0.018, -0.028);
+                sh.lineTo(0.045, -0.028); sh.closePath();
+                const g = new THREE.ShapeGeometry(sh);
+                const mesh = new THREE.Mesh(g, cx5SignalMat());
+                mesh.position.set(0.58 + dir * 0.10, 1.145, 0.70);
+                mesh.rotation.set(-1.05, 0, dir > 0 ? -Math.PI / 2 : Math.PI / 2);
+                return mesh;
+            };
+            const dashL = mkArrow(-1), dashR = mkArrow(1);
+            group.add(dashL);
+            group.add(dashR);
+            group.userData.sigLeft = [dashL];
+            group.userData.sigRight = [dashR];
             return group;
         }
-
 
         // NPC 車輛組合體（車身 + 車艙 + 車窗 + 車輪 + 頭燈），面向 +Z 行進方向
         function createNpcCar(bodyColorHex) {
@@ -2699,11 +2931,13 @@
                 if (name === ' ') e.preventDefault();
                 if (name) keys[name] = true;
 
-                // Q / E 方向燈、R 重來本關。忽略長按重複，避免方向燈連按開關。
+                // Q / E 方向燈、R 重來本關、C 循環車外視角、X 重置視角。忽略長按重複。
                 if (!e.repeat && isInitialized) {
                     if (e.code === 'KeyQ') toggleIndicator('left');
                     else if (e.code === 'KeyE') toggleIndicator('right');
                     else if (e.code === 'KeyR') loadScenario(currentScenarioIndex);
+                    else if (e.code === 'KeyC') { e.preventDefault(); cycleExteriorView(1); }
+                    else if (e.code === 'KeyX') { e.preventDefault(); resetExteriorView(); }
                 }
 
                 if (audioCtx && audioCtx.state === 'suspended') {
@@ -2768,6 +3002,7 @@
             bindMobileButton('mobileAccelBtn', 'ArrowUp');
             bindMobileButton('mobileBrakeBtn', ' ');
             bindMobileButton('mobileReverseBtn', 'ArrowDown');
+            setupOrbitControls();
         }
 
 
@@ -2789,33 +3024,39 @@
             if (btn) btn.classList.toggle('guide-off', !guidanceVisible);
         }
 
+        const INDICATOR_IDLE_CLASS = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-slate-600 text-slate-400";
+        const INDICATOR_ON_CLASS = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-amber-500 text-amber-400 indicator-on";
+
+        function syncIndicatorUI() {
+            const leftBtn = document.getElementById('leftIndicatorBtn');
+            const rightBtn = document.getElementById('rightIndicatorBtn');
+            if (!leftBtn || !rightBtn) return;
+            const lit = !!car.indicatorLit;
+            leftBtn.className = (car.indicator === 'left' && lit) ? INDICATOR_ON_CLASS : INDICATOR_IDLE_CLASS;
+            rightBtn.className = (car.indicator === 'right' && lit) ? INDICATOR_ON_CLASS : INDICATOR_IDLE_CLASS;
+            updateCx5Signals();
+        }
+
         // 熄滅方向燈（含 UI 重置）；latch 保留供關卡判定
         function clearIndicator() {
             car.indicator = null;
-            const idleClass = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-slate-600 text-slate-400";
-            document.getElementById('leftIndicatorBtn').className = idleClass;
-            document.getElementById('rightIndicatorBtn').className = idleClass;
+            car.indicatorLit = false;
+            car.indicatorTimer = 0;
+            syncIndicatorUI();
         }
 
         // Toggle cockpit indicators
         function toggleIndicator(side) {
             playSound('tick');
-            const leftBtn = document.getElementById('leftIndicatorBtn');
-            const rightBtn = document.getElementById('rightIndicatorBtn');
-
             if (car.indicator === side) {
                 clearIndicator();
             } else {
                 car.indicator = side;
                 car.indicatorLatch = side;
                 car.turnAccum = 0;
-                if (side === 'left') {
-                    leftBtn.className = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-amber-500 text-amber-400 blink-active";
-                    rightBtn.className = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-slate-600 text-slate-400";
-                } else {
-                    rightBtn.className = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-amber-500 text-amber-400 blink-active";
-                    leftBtn.className = "p-3 bg-slate-800 rounded-xl hover:bg-slate-700 transition border border-slate-600 text-slate-400";
-                }
+                car.indicatorTimer = 0;
+                car.indicatorLit = true;
+                syncIndicatorUI();
             }
         }
 
@@ -3020,12 +3261,14 @@
             const wheelRotationDegree = car.steering * 420;
             document.getElementById('steeringWheel').style.transform = `rotate(${wheelRotationDegree}deg)`;
 
-            // Blinker ticker sound sync
+            // 方向燈閃爍：約每 0.5 秒切換一次（與 tick 音效、HUD、車體燈同步）
             if (car.indicator) {
                 car.indicatorTimer += f;
                 if (car.indicatorTimer >= 30) {
                     car.indicatorTimer -= 30;
+                    car.indicatorLit = !car.indicatorLit;
                     playSound('tick');
+                    syncIndicatorUI();
                 }
             }
 
@@ -3081,14 +3324,47 @@
             }
 
             if (cameraMode === 'chase') {
-                // 車外追蹤視角：車後上方，平滑跟隨
-                const chaseTarget = new THREE.Vector3(
-                    car.position.x - forwardX * 9,
-                    5.2,
-                    car.position.z - forwardZ * 9
+                const view = currentExteriorView();
+                if (orbitIdleAt && !orbitDrag && !orbitPinch) {
+                    const waited = performance.now() - orbitIdleAt;
+                    if (waited > ORBIT_RETURN_MS) {
+                        const k = 1 - Math.pow(0.9, Math.max(0.5, f));
+                        orbit.dAz *= (1 - k);
+                        orbit.dEl *= (1 - k);
+                        orbit.dDist *= (1 - k);
+                        if (Math.abs(orbit.dAz) < 0.15 && Math.abs(orbit.dEl) < 0.1 && Math.abs(orbit.dDist) < 0.04) {
+                            resetOrbitOffset();
+                        }
+                    }
+                }
+                const az = THREE.MathUtils.degToRad(view.az + orbit.dAz);
+                const el = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(view.el + orbit.dEl, ORBIT_EL_MIN, ORBIT_EL_MAX));
+                const dist = THREE.MathUtils.clamp(view.dist + orbit.dDist, ORBIT_DIST_MIN, ORBIT_DIST_MAX);
+                const rightX = -forwardZ, rightZ = forwardX;
+                const horiz = dist * Math.cos(el);
+                const localX = horiz * Math.sin(az);
+                const localY = dist * Math.sin(el);
+                const localZ = -horiz * Math.cos(az);
+                _orbitTarget.set(
+                    car.position.x + rightX * localX + forwardX * localZ,
+                    localY,
+                    car.position.z + rightZ * localX + forwardZ * localZ
                 );
-                camera.position.lerp(chaseTarget, 0.18);
-                camera.lookAt(car.position.x + forwardX * 4, 1.0, car.position.z + forwardZ * 4);
+                _orbitLook.set(
+                    car.position.x + forwardX * view.lookFwd,
+                    view.lookY,
+                    car.position.z + forwardZ * view.lookFwd
+                );
+                const dragging = !!(orbitDrag || orbitPinch);
+                const userAdj = dragging || Math.abs(orbit.dAz) + Math.abs(orbit.dEl) + Math.abs(orbit.dDist) > 0.05;
+                const lerpK = dragging ? 0.85 : (view.id === 'chase' && !userAdj ? 0.18 : 0.40);
+                if (orbitSnap) {
+                    camera.position.copy(_orbitTarget);
+                    orbitSnap = false;
+                } else {
+                    camera.position.lerp(_orbitTarget, lerpK);
+                }
+                camera.lookAt(_orbitLook);
                 camera.fov += (getBaseFov(camera.aspect) - camera.fov) * 0.08;
                 camera.updateProjectionMatrix();
                 return;
@@ -3121,13 +3397,11 @@
         }
 
 
-        // 切換車內 / 車外視角
+        // 切換車內 / 車外視角（車外會記住目前的預設視角）
         function toggleCameraView() {
             cameraMode = cameraMode === 'cockpit' ? 'chase' : 'cockpit';
-            if (playerHood) playerHood.visible = cameraMode === 'cockpit';
-            if (playerCarMesh) playerCarMesh.visible = cameraMode === 'chase';
-            const btn = document.getElementById('cameraToggleBtn');
-            if (btn) btn.textContent = cameraMode === 'cockpit' ? '📷 車內' : '📷 車外';
+            if (cameraMode === 'chase') orbitSnap = true;
+            applyExteriorVisibility();
         }
 
 
@@ -3194,7 +3468,16 @@
             pedX: () => pedestrian ? pedestrian.position.x : null,
             pedDone: () => pedestrianDone,
             scenarioIndex: () => currentScenarioIndex,
-            isDriving: () => isDriving
+            isDriving: () => isDriving,
+            cameraMode: () => cameraMode,
+            exteriorView: () => currentExteriorView().id,
+            setExteriorView: (id) => {
+                const i = EXTERIOR_VIEWS.findIndex((v) => v.id === id);
+                if (i >= 0) { exteriorViewIndex = i; resetOrbitOffset(); if (cameraMode === 'cockpit') cameraMode = 'chase'; applyExteriorVisibility(); }
+            },
+            orbit: orbit,
+            resetOrbit: resetExteriorView,
+            indicatorLit: () => !!car.indicatorLit
         };
 
         window.addEventListener('resize', () => {
