@@ -1368,24 +1368,16 @@
             oncomingCar.position.set(4, 0, -120);
             scene.add(oncomingCar);
 
-            // Populate landscape with scenic Okinawa Palm trees
-            for (let i = -160; i <= 160; i += 32) {
-                if (Math.abs(i) > 16) {
-                    scene.add(createPalmTree(-12, i));
-                    scene.add(createPalmTree(12, i));
-                    scene.add(createPalmTree(-16, i));
-                    scene.add(createPalmTree(16, i));
-                }
-            }
-
+            // 棕櫚樹、灌木、電線桿、屋頂、遠景改在 buildEnvExtras()（InstancedMesh／合併幾何）
             buildStreetscape();
             buildScenery();
+            buildEnvExtras();
 
             playerHood = createPlayerHood();
             scene.add(playerHood);
 
-            // 第三人稱視角用的玩家車體：低多邊形 Audi R8 造型（預設隱藏）
-            playerCarMesh = createR8Car(0xf1f5f9);
+            // 第三人稱視角用的玩家車體：紅色 Mazda CX-5 風格休旅車（預設隱藏）
+            playerCarMesh = createCx5Car();
             playerCarMesh.visible = false;
             scene.add(playerCarMesh);
 
@@ -1423,143 +1415,454 @@
         }
 
 
-        // 玩家第一人稱引擎蓋（消除懸浮感），位姿於 update3DCamera 逐幀同步
-        let playerHood = null;
-        function createPlayerHood() {
-            const group = new THREE.Group();
-            const paintMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, metalness: 0.55 });
-            const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 });
-
-            const dash = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.28, 0.45), darkMat);
-            dash.position.set(0, 1.0, 0.85);
-            group.add(dash);
-
-            const hood = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.08, 1.35), paintMat);
-            hood.position.set(0, 0.92, 1.72);
-            hood.rotation.x = 0.04; // 前緣略下斜
-            group.add(hood);
-
-            return group;
+        // ===== 第二輪畫面優化（2026-11-22）：共用幾何工具 =====
+        // 合併多個幾何（各自套用矩陣、可帶頂點色）成單一 BufferGeometry，減少 draw call
+        function gfxMerge(parts) {
+            const pos = [], nor = [], uvs = [], cols = [];
+            let hasUv = true, hasCol = false;
+            parts.forEach((p) => { if (p.color) hasCol = true; });
+            parts.forEach((p) => {
+                const src = p.geo || p;
+                let g = src.index ? src.toNonIndexed() : src.clone();
+                if (p.matrix) g.applyMatrix4(p.matrix);
+                if (!g.attributes.normal) g.computeVertexNormals();
+                pos.push(g.attributes.position.array);
+                nor.push(g.attributes.normal.array);
+                if (g.attributes.uv) uvs.push(g.attributes.uv.array); else hasUv = false;
+                if (hasCol) {
+                    const n = g.attributes.position.count, c = new Float32Array(n * 3);
+                    const col = p.color || [1, 1, 1];
+                    for (let i = 0; i < n; i++) { c[i * 3] = col[0]; c[i * 3 + 1] = col[1]; c[i * 3 + 2] = col[2]; }
+                    cols.push(c);
+                }
+                g.dispose();
+            });
+            const cat = (arrs) => {
+                let n = 0; arrs.forEach((a) => { n += a.length; });
+                const out = new Float32Array(n); let o = 0;
+                arrs.forEach((a) => { out.set(a, o); o += a.length; });
+                return out;
+            };
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(cat(pos), 3));
+            geo.setAttribute('normal', new THREE.BufferAttribute(cat(nor), 3));
+            if (hasUv && uvs.length) geo.setAttribute('uv', new THREE.BufferAttribute(cat(uvs), 2));
+            if (hasCol) geo.setAttribute('color', new THREE.BufferAttribute(cat(cols), 3));
+            geo.computeBoundingSphere();
+            return geo;
+        }
+        // 帶位置／旋轉／縮放的合併零件
+        function gfxPart(geo, x, y, z, rx, ry, rz, sx, sy, sz, color) {
+            const m = new THREE.Matrix4().compose(
+                new THREE.Vector3(x, y, z),
+                new THREE.Quaternion().setFromEuler(new THREE.Euler(rx || 0, ry || 0, rz || 0)),
+                new THREE.Vector3(sx || 1, sy || 1, sz || 1)
+            );
+            return { geo, matrix: m, color };
+        }
+        // sRGB hex -> 線性 [r, g, b]（頂點色／instance 色用）
+        function gfxLin(hex) {
+            const c = new THREE.Color(hex).convertSRGBToLinear();
+            return [c.r, c.g, c.b];
+        }
+        // 固定種子亂數（每次載入場景相同）
+        function gfxRand(seed) {
+            let a = seed >>> 0;
+            return () => {
+                a = (a + 0x6D2B79F5) >>> 0;
+                let t = a;
+                t = Math.imul(t ^ (t >>> 15), t | 1);
+                t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+                return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+            };
         }
 
 
-        // 低多邊形 Audi R8 造型玩家車（車外視角用），面向 +Z 行進方向
-        // 全程式化幾何：側面輪廓擠出車身 + 細節件，風格貼合場景、無外部模型資源
-        function createR8Car(bodyColorHex) {
+        // ===== 紅色 Mazda CX-5 風格玩家車（全程序化幾何，無外部模型、無品牌商標） =====
+        // 尺寸參考實車約 4.55m × 1.84m × 1.68m、軸距 2.70m；原點在地面、車頭朝 local +Z
+        const CX5 = {
+            halfW: 0.92,
+            wheelR: 0.36,
+            wheelX: 0.80,
+            wheelZ: [1.38, -1.32],
+            paint: 0x991a20,     // 魂動紅（金屬紅，clearcoat）
+            steerMax: 0.55       // 前輪最大視覺轉角（rad），對應 car.steering ±0.07
+        };
+
+        // 側面輪廓擠出：shape x = 車長方向（+ 為車頭）、y = 高度；擠出寬度沿 local X 置中
+        function cx5Extrude(points, width, bevel) {
+            const s = new THREE.Shape();
+            s.moveTo(points[0][0], points[0][1]);
+            for (let i = 1; i < points.length; i++) s.lineTo(points[i][0], points[i][1]);
+            const depth = width - bevel * 2;
+            const geo = new THREE.ExtrudeGeometry(s, {
+                depth, bevelEnabled: bevel > 0, bevelThickness: bevel, bevelSize: bevel, bevelOffset: -bevel, bevelSegments: 2, curveSegments: 8
+            });
+            geo.rotateY(-Math.PI / 2);
+            geo.translate(depth / 2, 0, 0);
+            return geo;
+        }
+        // 依頂點高度／前後位置把車寬向內收（肩線、車頭車尾收窄、座艙 tumblehome）
+        function cx5Taper(geo, fn) {
+            if (geo.index) { const ni = geo.toNonIndexed(); geo.dispose(); geo = ni; }
+            const p = geo.attributes.position;
+            for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * fn(p.getY(i), p.getZ(i)));
+            p.needsUpdate = true;
+            cx5SmoothNormals(geo, 40);
+            geo.computeBoundingSphere();
+            return geo;
+        }
+        // 非索引幾何的平滑法線：同位置頂點、夾角小於 creaseDeg 的面法線取平均（保留稜線、消除大面上的三角形斜紋）
+        function cx5SmoothNormals(geo, creaseDeg) {
+            const p = geo.attributes.position, n = p.count;
+            const fN = new Float32Array(n), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+            const faceN = [];
+            for (let i = 0; i < n; i += 3) {
+                a.fromBufferAttribute(p, i); b.fromBufferAttribute(p, i + 1); c.fromBufferAttribute(p, i + 2);
+                const fn = new THREE.Vector3().subVectors(c, b).cross(new THREE.Vector3().subVectors(a, b));
+                const area = fn.length();
+                faceN.push(area > 1e-12 ? fn.divideScalar(area) : new THREE.Vector3(0, 1, 0));
+            }
+            const key = (i) => `${Math.round(p.getX(i) * 1e4)},${Math.round(p.getY(i) * 1e4)},${Math.round(p.getZ(i) * 1e4)}`;
+            const groups = new Map();
+            for (let i = 0; i < n; i++) {
+                const k = key(i);
+                if (!groups.has(k)) groups.set(k, []);
+                groups.get(k).push(i);
+            }
+            const cosT = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
+            const out = new Float32Array(n * 3), acc = new THREE.Vector3();
+            groups.forEach((idx) => {
+                idx.forEach((i) => {
+                    const ni = faceN[Math.floor(i / 3)];
+                    acc.set(0, 0, 0);
+                    idx.forEach((j) => { const nj = faceN[Math.floor(j / 3)]; if (ni.dot(nj) >= cosT) acc.add(nj); });
+                    acc.normalize();
+                    out[i * 3] = acc.x; out[i * 3 + 1] = acc.y; out[i * 3 + 2] = acc.z;
+                });
+            });
+            geo.setAttribute('normal', new THREE.BufferAttribute(out, 3));
+            return geo;
+        }
+        const cx5Clamp01 = (v) => Math.max(0, Math.min(1, v));
+        const cx5BodyTaper = (y, z) => {
+            let f = 1 - 0.05 * cx5Clamp01((y - 0.85) / 0.23);          // 肩線內收
+            f *= 1 - 0.03 * cx5Clamp01((0.45 - y) / 0.15);              // 下緣內收
+            if (z > 1.7) f *= 1 - 0.07 * Math.pow(cx5Clamp01((z - 1.7) / 0.6), 2);   // 車頭收窄
+            if (z < -1.9) f *= 1 - 0.05 * Math.pow(cx5Clamp01((-1.9 - z) / 0.4), 2); // 車尾收窄
+            return f;
+        };
+        const cx5CabinTaper = (y) => 1 - 0.13 * cx5Clamp01((y - 1.06) / 0.56);  // 座艙 tumblehome
+
+        // 下車身（含輪拱缺口）與引擎蓋輪廓
+        function cx5LowerProfile() {
+            const pts = [[2.2, 0.30], [2.275, 0.40], [2.285, 0.62], [2.27, 0.80], [2.17, 0.90], [2.02, 0.95],
+                [1.5, 1.01], [0.95, 1.06], [-2.0, 1.08], [-2.2, 1.06], [-2.27, 0.96], [-2.285, 0.62],
+                [-2.26, 0.42], [-2.17, 0.32]];
+            const R = 0.45, cy = 0.36;
+            [CX5.wheelZ[1], CX5.wheelZ[0]].forEach((wz) => {
+                pts.push([wz - R, 0.30]);
+                for (let k = 0; k <= 10; k++) {
+                    const t = Math.PI - (k / 10) * Math.PI;
+                    pts.push([wz + R * Math.cos(t), cy + R * Math.sin(t)]);
+                }
+                pts.push([wz + R, 0.30]);
+            });
+            return pts;
+        }
+        const CX5_CABIN = [[1.0, 1.04], [-0.08, 1.57], [-0.3, 1.60], [-1.45, 1.62], [-1.9, 1.56], [-2.2, 1.12], [-2.2, 1.04]];
+        const CX5_CABIN_HALF = 0.83;
+
+        // 以四個角點建立一片薄玻璃（兩面可見）
+        function cx5Quad(a, b, c, d) {
+            const g = new THREE.BufferGeometry();
+            g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([...a, ...b, ...c, ...a, ...c, ...d]), 3));
+            g.computeVertexNormals();
+            return g;
+        }
+
+        // 程序化車牌（白底綠字，中性號碼，系統字型）
+        let cx5PlateTex = null;
+        function cx5PlateTexture() {
+            if (cx5PlateTex) return cx5PlateTex;
+            const c = document.createElement('canvas');
+            c.width = 256; c.height = 128;
+            const g = c.getContext('2d');
+            g.fillStyle = '#f8fafc'; g.fillRect(0, 0, 256, 128);
+            g.strokeStyle = '#166534'; g.lineWidth = 6; g.strokeRect(4, 4, 248, 120);
+            g.fillStyle = '#166534';
+            g.textAlign = 'center'; g.textBaseline = 'middle';
+            g.font = 'bold 30px sans-serif'; g.fillText('沖縄 300 わ', 128, 34);
+            g.font = 'bold 64px sans-serif'; g.fillText('12-34', 136, 88);
+            cx5PlateTex = new THREE.CanvasTexture(c);
+            cx5PlateTex.encoding = THREE.sRGBEncoding;
+            return cx5PlateTex;
+        }
+        // 水箱罩網格紋理（黑色菱形網格）
+        function cx5GrilleTexture() {
+            const c = document.createElement('canvas');
+            c.width = c.height = 64;
+            const g = c.getContext('2d');
+            g.fillStyle = '#0b0d10'; g.fillRect(0, 0, 64, 64);
+            g.strokeStyle = '#3a3f46'; g.lineWidth = 3;
+            g.beginPath();
+            g.moveTo(0, 32); g.lineTo(32, 0); g.lineTo(64, 32); g.lineTo(32, 64); g.closePath();
+            g.moveTo(-32, 32); g.lineTo(0, 64); g.moveTo(32, 64); g.lineTo(64, 96);
+            g.stroke();
+            const t = new THREE.CanvasTexture(c);
+            t.wrapS = t.wrapT = THREE.RepeatWrapping;
+            t.repeat.set(14, 6);
+            t.encoding = THREE.sRGBEncoding;
+            return t;
+        }
+
+        function cx5Materials() {
+            return {
+                paint: new THREE.MeshPhysicalMaterial({ color: CX5.paint, metalness: 0.25, roughness: 0.38, clearcoat: 0.8, clearcoatRoughness: 0.12 }),
+                hoodPaint: new THREE.MeshStandardMaterial({ color: CX5.paint, metalness: 0.2, roughness: 0.42 }),
+                interior: new THREE.MeshStandardMaterial({ color: 0x121418, roughness: 0.95 }),
+                black: new THREE.MeshStandardMaterial({ color: 0x15171a, roughness: 0.8, side: THREE.DoubleSide }),
+                chrome: new THREE.MeshStandardMaterial({ color: 0xdfe3e8, roughness: 0.16, metalness: 1.0 }),
+                silver: new THREE.MeshStandardMaterial({ color: 0xb8bec6, roughness: 0.3, metalness: 0.85 }),
+                glass: new THREE.MeshStandardMaterial({ color: 0x182029, roughness: 0.06, metalness: 0.9, side: THREE.DoubleSide }),
+                tire: new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.92 }),
+                led: new THREE.MeshBasicMaterial({ color: 0xf4f8ff }),
+                drl: new THREE.MeshBasicMaterial({ color: 0xe6f0ff }),
+                lampHousing: new THREE.MeshStandardMaterial({ color: 0x1d232b, roughness: 0.2, metalness: 0.6 }),
+                tail: new THREE.MeshBasicMaterial({ color: 0xc0101c }),
+                tailInner: new THREE.MeshBasicMaterial({ color: 0xff3a3a }),
+                plate: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, map: cx5PlateTexture() }),
+                grille: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0.3, map: cx5GrilleTexture() })
+            };
+        }
+
+        // 車外視角用完整車體
+        function createCx5Car() {
             const group = new THREE.Group();
-            const paintMat = new THREE.MeshStandardMaterial({ color: bodyColorHex, roughness: 0.3, metalness: 0.45 });
-            const darkMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.85 });
-            const glassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.1, metalness: 0.7 });
-            const bladeMat = new THREE.MeshStandardMaterial({ color: 0x374151, roughness: 0.5, metalness: 0.4 });
+            const M = cx5Materials();
+            const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
 
-            // 側面輪廓（shape x = 車長方向，+x 車頭；y = 高度）：低扁楔形 + 斜背
-            const profile = new THREE.Shape();
-            profile.moveTo(2.2, 0.2);    // 車頭下緣
-            profile.lineTo(2.2, 0.5);    // 低鼻頭
-            profile.lineTo(1.15, 0.66);  // 引擎蓋緩升
-            profile.lineTo(0.5, 0.7);    // 擋風玻璃基部
-            profile.lineTo(-0.15, 1.12); // 座艙頂前緣（大斜度 A 柱）
-            profile.lineTo(-0.85, 1.08); // 車頂後緣
-            profile.lineTo(-1.95, 0.74); // 斜背（fastback）
-            profile.lineTo(-2.2, 0.72);  // 車尾上緣
-            profile.lineTo(-2.2, 0.26);  // 車尾下緣
-            profile.lineTo(2.2, 0.2);    // 平坦車底
-            const bodyGeo = new THREE.ExtrudeGeometry(profile, { depth: 1.9, bevelEnabled: false });
-            const body = new THREE.Mesh(bodyGeo, paintMat);
-            // 擠出沿 z：旋轉使輪廓 +x 對齊 local +z（車頭）；旋轉後擠出深度朝 local -x，故 +0.95 置中
-            body.rotation.y = -Math.PI / 2;
-            body.position.x = 0.95;
-            body.castShadow = true;
-            group.add(body);
+            // --- 車漆件：下車身 + 座艙 + 後照鏡蓋 + 尾翼（合併成一個 mesh）
+            const lower = cx5Taper(cx5Extrude(cx5LowerProfile(), CX5.halfW * 2, 0.04), cx5BodyTaper);
+            const cabin = cx5Taper(cx5Extrude(CX5_CABIN, CX5_CABIN_HALF * 2, 0.03), cx5CabinTaper);
+            const paintParts = [lower, cabin, gfxPart(box(1.3, 0.04, 0.24), 0, 1.585, -1.9, 0.12)];
+            [-1, 1].forEach((sd) => paintParts.push(gfxPart(box(0.13, 0.13, 0.22), sd * 1.0, 1.16, 0.74, 0, sd * 0.15)));
+            const paint = new THREE.Mesh(gfxMerge(paintParts), M.paint);
+            group.add(paint);
 
-            // 座艙玻璃帶（略寬於車身，形成黑色環繞座艙）
-            const glass = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.34, 1.15), glassMat);
-            glass.position.set(0, 0.86, -0.42);
-            group.add(glass);
-            const windshield = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.62), glassMat);
-            windshield.position.set(0, 0.9, 0.24);
-            windshield.rotation.x = -0.57; // 大斜度前擋
-            group.add(windshield);
+            // --- 玻璃：前擋、後擋、兩側車窗
+            const glassParts = [];
+            const fw = (y) => 0.80 * cx5CabinTaper(y);
+            const wsA = [0.929, 1.075], wsB = [-0.049, 1.555];   // 位於座艙前斜面上
+            const wsN = [0.008 * 0.441, 0.008 * 0.898];
+            glassParts.push(cx5Quad(
+                [-fw(wsA[1]), wsA[1] + wsN[1], wsA[0] + wsN[0]], [fw(wsA[1]), wsA[1] + wsN[1], wsA[0] + wsN[0]],
+                [fw(wsB[1]) - 0.03, wsB[1] + wsN[1], wsB[0] + wsN[0]], [-fw(wsB[1]) + 0.03, wsB[1] + wsN[1], wsB[0] + wsN[0]]));
+            const rwA = [-1.92, 1.52], rwB = [-2.16, 1.19], rwN = [-0.009 * 0.83, 0.009 * 0.56];
+            glassParts.push(cx5Quad(
+                [-fw(rwA[1]) + 0.12, rwA[1] + rwN[1], rwA[0] + rwN[0]], [fw(rwA[1]) - 0.12, rwA[1] + rwN[1], rwA[0] + rwN[0]],
+                [fw(rwB[1]) - 0.1, rwB[1] + rwN[1], rwB[0] + rwN[0]], [-fw(rwB[1]) + 0.1, rwB[1] + rwN[1], rwB[0] + rwN[0]]));
+            const dlo = new THREE.Shape();
+            [[0.78, 1.12], [-0.04, 1.52], [-1.42, 1.55], [-1.84, 1.49], [-2.0, 1.33], [-1.92, 1.12]].forEach(([z, y], i) => {
+                if (i === 0) dlo.moveTo(z, y); else dlo.lineTo(z, y);
+            });
+            [-1, 1].forEach((sd) => {
+                const g = new THREE.ShapeGeometry(dlo);
+                g.rotateY(-Math.PI / 2);
+                g.translate(sd * (CX5_CABIN_HALF + 0.006), 0, 0);
+                glassParts.push(cx5Taper(g, (y) => cx5CabinTaper(y)));
+            });
+            group.add(new THREE.Mesh(gfxMerge(glassParts), M.glass));
 
-            // 前格柵（R8 大六角單框）與兩側進氣口
-            const grille = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.3, 0.08), darkMat);
-            grille.position.set(0, 0.38, 2.18);
+            // --- 黑色塑料件：輪拱飾板、側裙、前後保險桿下緣、B 柱、後照鏡座、進氣口
+            const blackParts = [];
+            const arch = new THREE.TorusGeometry(0.47, 0.05, 6, gfxSeg(18), Math.PI);
+            arch.rotateY(Math.PI / 2);
+            CX5.wheelZ.forEach((wz) => [-1, 1].forEach((sd) => blackParts.push(gfxPart(arch, sd * 0.905, 0.36, wz, 0, 0, 0, 0.6, 1, 1))));
+            // 輪拱內襯（黑色半圓筒，遮住輪拱內側的車漆面）
+            const liner = new THREE.CylinderGeometry(0.44, 0.44, 1.76, gfxSeg(16), 1, true, 0, Math.PI);
+            liner.rotateZ(Math.PI / 2);
+            CX5.wheelZ.forEach((wz) => blackParts.push(gfxPart(liner, 0, 0.36, wz)));
+            [-1, 1].forEach((sd) => {
+                blackParts.push(gfxPart(box(0.05, 0.13, 1.78), sd * 0.9, 0.37, 0.03));                 // 側裙
+                blackParts.push(gfxPart(box(0.035, 0.42, 0.09), sd * (CX5_CABIN_HALF * cx5CabinTaper(1.32) + 0.008), 1.32, -0.48)); // B 柱
+                blackParts.push(gfxPart(box(0.1, 0.07, 0.12), sd * 0.9, 1.11, 0.76));                 // 後照鏡座
+                blackParts.push(gfxPart(box(0.07, 0.11, 0.035), sd * 1.0, 1.16, 0.865, 0, sd * 0.15)); // 鏡面
+                blackParts.push(gfxPart(box(0.16, 0.13, 0.05), sd * 0.66, 0.5, 2.268));              // 前保險桿兩側導風口
+            });
+            blackParts.push(gfxPart(box(1.66, 0.12, 0.1), 0, 0.33, 2.21));     // 前下緣
+            blackParts.push(gfxPart(box(1.06, 0.09, 0.06), 0, 0.42, 2.26));    // 前下進氣口
+            blackParts.push(gfxPart(box(1.74, 0.17, 0.1), 0, 0.38, -2.24));    // 後保險桿下緣
+            group.add(new THREE.Mesh(gfxMerge(blackParts), M.black));
+
+            // --- 鉻／銀色件：水箱罩鉻邊、窗框下緣鉻條、車門下緣鉻飾、門把、車頂架、護板、排氣尾管、無字圓標
+            const grilleShapePts = [[-0.5, 0.79], [0.5, 0.79], [0.47, 0.6], [0.3, 0.465], [-0.3, 0.465], [-0.47, 0.6]];
+            const mkShape = (pts, s, cy) => {
+                const sh = new THREE.Shape();
+                pts.forEach(([x, y], i) => { const px = x * s, py = cy + (y - cy) * s; if (i === 0) sh.moveTo(px, py); else sh.lineTo(px, py); });
+                return sh;
+            };
+            const ring = mkShape(grilleShapePts, 1.06, 0.63);
+            ring.holes.push(mkShape(grilleShapePts, 1.0, 0.63));
+            const chromeParts = [];
+            const ringGeo = new THREE.ExtrudeGeometry(ring, { depth: 0.018, bevelEnabled: false });
+            chromeParts.push(gfxPart(ringGeo, 0, 0, 2.284));
+            chromeParts.push(gfxPart(new THREE.TorusGeometry(0.06, 0.009, 6, gfxSeg(24)), 0, 0.64, 2.3));
+            [-1, 1].forEach((sd) => {
+                const beltX = sd * (CX5_CABIN_HALF * cx5CabinTaper(1.11) + 0.012);
+                chromeParts.push(gfxPart(box(0.012, 0.022, 2.78), beltX, 1.11, -0.52));          // 窗框下緣
+                chromeParts.push(gfxPart(box(0.012, 0.025, 1.5), sd * 0.935, 0.47, 0.05));       // 車門下緣鉻飾
+                [0.28, -0.82].forEach((hz) => chromeParts.push(gfxPart(box(0.02, 0.03, 0.17), sd * 0.9, 0.95, hz))); // 門把
+            });
+            group.add(new THREE.Mesh(gfxMerge(chromeParts), M.chrome));
+
+            const silverParts = [];
+            [-1, 1].forEach((sd) => {
+                silverParts.push(gfxPart(box(0.045, 0.035, 1.55), sd * 0.6, 1.645, -0.85));     // 車頂架
+                [-0.12, -1.6].forEach((lz) => silverParts.push(gfxPart(box(0.05, 0.06, 0.08), sd * 0.6, 1.615, lz)));
+            });
+            silverParts.push(gfxPart(box(0.9, 0.045, 0.07), 0, 0.29, 2.2));                     // 前護板（雙色下護板）
+            silverParts.push(gfxPart(box(0.9, 0.045, 0.07), 0, 0.29, -2.22));                    // 後護板
+            const pipe = new THREE.CylinderGeometry(0.045, 0.045, 0.1, gfxSeg(16));
+            pipe.rotateX(Math.PI / 2);
+            [-0.55, 0.55].forEach((ex) => silverParts.push(gfxPart(pipe, ex, 0.33, -2.29)));
+            group.add(new THREE.Mesh(gfxMerge(silverParts), M.silver));
+
+            // --- 水箱罩網格
+            const grilleGeo = new THREE.ShapeGeometry(mkShape(grilleShapePts, 1.0, 0.63));
+            const grille = new THREE.Mesh(grilleGeo, M.grille);
+            grille.position.z = 2.291;
             group.add(grille);
-            [-0.75, 0.75].forEach((gx) => {
-                const intake = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.08), darkMat);
-                intake.position.set(gx, 0.36, 2.18);
-                group.add(intake);
-            });
 
-            // LED 頭燈（白色薄片 + 冷白日行燈條）
-            const headlightMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
-            const drlMat = new THREE.MeshBasicMaterial({ color: 0xbfdbfe });
-            [-0.72, 0.72].forEach((hx) => {
-                const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.1, 0.06), headlightMat);
-                lamp.position.set(hx, 0.58, 2.2);
-                group.add(lamp);
-                const drl = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.03, 0.06), drlMat);
-                drl.position.set(hx, 0.51, 2.21);
-                group.add(drl);
+            // --- 頭燈：細長燈殼 + LED 燈條 + C 形日行燈（沿車頭斜面擺放）
+            const housingParts = [], ledParts = [], drlParts = [];
+            // 車頭斜面：z + y = 3.07，法線 (y, z) = (0.707, 0.707)；off = 沿法線外推距離
+            const onSlope = (y, off) => [y + off * 0.7071, 3.07 - y + off * 0.7071];
+            [-1, 1].forEach((sd) => {
+                const hx = sd * 0.655, rz = sd * 0.1, R = [-Math.PI / 4, 0, rz];
+                const at = (x, y, off, w, h, list) => { const [py, pz] = onSlope(y, off); list.push(gfxPart(box(w, h, 0.012), x, py, pz, ...R)); };
+                const [hy, hz] = onSlope(0.835, 0);
+                housingParts.push(gfxPart(box(0.36, 0.085, 0.05), hx, hy, hz, ...R));
+                at(hx - sd * 0.04, 0.838, 0.03, 0.2, 0.026, ledParts);           // LED 投射燈條
+                at(hx, 0.808, 0.032, 0.33, 0.012, drlParts);                      // C 形日行燈：下緣
+                at(hx + sd * 0.01, 0.866, 0.032, 0.3, 0.012, drlParts);           // C 形日行燈：上緣
+                at(hx + sd * 0.162, 0.84, 0.032, 0.014, 0.06, drlParts);          // C 形日行燈：外側
             });
+            group.add(new THREE.Mesh(gfxMerge(housingParts), M.lampHousing));
+            group.add(new THREE.Mesh(gfxMerge(ledParts), M.led));
+            group.add(new THREE.Mesh(gfxMerge(drlParts), M.drl));
 
-            // 尾燈（紅色細條）與尾翼唇
-            const tailMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
-            [-0.66, 0.66].forEach((tx) => {
-                const tail = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.08, 0.05), tailMat);
-                tail.position.set(tx, 0.62, -2.22);
-                group.add(tail);
+            // --- 後燈：橫向細長燈 + 側面包覆 + 內圈亮環
+            const tailParts = [], tailInnerParts = [];
+            [-1, 1].forEach((sd) => {
+                tailParts.push(gfxPart(box(0.42, 0.075, 0.04), sd * 0.635, 0.895, -2.272));
+                tailParts.push(gfxPart(box(0.03, 0.07, 0.22), sd * 0.9, 0.895, -2.15));
+                tailInnerParts.push(gfxPart(box(0.3, 0.018, 0.02), sd * 0.66, 0.895, -2.295));
+                tailInnerParts.push(gfxPart(box(0.018, 0.05, 0.02), sd * 0.8, 0.895, -2.295));
             });
-            const spoiler = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.05, 0.28), paintMat);
-            spoiler.position.set(0, 0.76, -2.1);
-            group.add(spoiler);
+            group.add(new THREE.Mesh(gfxMerge(tailParts), M.tail));
+            group.add(new THREE.Mesh(gfxMerge(tailInnerParts), M.tailInner));
 
-            // 側刃 side blade（R8 標誌性深色飾板，座艙後方兩側）
-            [-0.97, 0.97].forEach((sx) => {
-                const blade = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.5, 0.82), bladeMat);
-                blade.position.set(sx, 0.6, -0.95);
-                group.add(blade);
-            });
+            // --- 車牌（前、後）
+            const plateGeo = new THREE.PlaneGeometry(0.33, 0.165);
+            const plateF = new THREE.Mesh(plateGeo, M.plate);
+            plateF.position.set(0, 0.42, 2.312);
+            group.add(plateF);
+            const plateR = new THREE.Mesh(plateGeo, M.plate);
+            plateR.position.set(0, 0.74, -2.298);
+            plateR.rotation.y = Math.PI;
+            group.add(plateR);
 
-            // 後視鏡
-            [-1.02, 1.02].forEach((mx) => {
-                const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.1, 0.14), paintMat);
-                mirror.position.set(mx, 0.82, 0.55);
-                group.add(mirror);
-            });
-
-            // 四出排氣（尾部下方兩對深色圓管）
-            const exhaustGeo = new THREE.CylinderGeometry(0.06, 0.06, 0.12, gfxSeg(16));
-            exhaustGeo.rotateX(Math.PI / 2);
-            [-0.55, -0.35, 0.35, 0.55].forEach((ex) => {
-                const pipe = new THREE.Mesh(exhaustGeo, darkMat);
-                pipe.position.set(ex, 0.3, -2.24);
-                group.add(pipe);
-            });
-
-            // 車輪：胎 + 銀色輪圈盤
-            const tireGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.3, gfxSeg(32));
+            // --- 車輪：轉向樞軸（前輪）→ 滾動群組 → 輪胎 + 10 輻鋁圈
+            const wheels = [], frontPivots = [];
+            const tireGeo = new THREE.CylinderGeometry(CX5.wheelR, CX5.wheelR, 0.24, gfxSeg(28));
             tireGeo.rotateZ(Math.PI / 2);
-            const rimGeo = new THREE.CylinderGeometry(0.21, 0.21, 0.32, gfxSeg(24));
-            rimGeo.rotateZ(Math.PI / 2);
-            const rimMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.8 });
-            [[-0.93, 1.35], [0.93, 1.35], [-0.93, -1.3], [0.93, -1.3]].forEach(([wx, wz]) => {
-                const tire = new THREE.Mesh(tireGeo, darkMat);
-                tire.position.set(wx, 0.36, wz);
-                group.add(tire);
-                const rim = new THREE.Mesh(rimGeo, rimMat);
-                rim.position.set(wx, 0.36, wz);
-                group.add(rim);
+            const barrelGeo = new THREE.CylinderGeometry(0.25, 0.25, 0.245, gfxSeg(24));
+            barrelGeo.rotateZ(Math.PI / 2);
+            const tireMerged = gfxMerge([tireGeo, barrelGeo]);
+            const rimGeoFor = (sd) => {
+                const parts = [];
+                const lip = new THREE.TorusGeometry(0.25, 0.014, 4, gfxSeg(24));
+                lip.rotateY(Math.PI / 2);
+                parts.push(gfxPart(lip, sd * 0.121, 0, 0));
+                const hub = new THREE.CylinderGeometry(0.06, 0.07, 0.03, gfxSeg(12));
+                hub.rotateZ(Math.PI / 2);
+                parts.push(gfxPart(hub, sd * 0.125, 0, 0));
+                const spoke = box(0.022, 0.2, 0.032);
+                for (let k = 0; k < 10; k++) {
+                    const a = (k / 10) * Math.PI * 2;
+                    parts.push(gfxPart(spoke, sd * 0.124, Math.cos(a) * 0.15, Math.sin(a) * 0.15, a, 0, 0));
+                }
+                return gfxMerge(parts);
+            };
+            const rimGeo = { '-1': rimGeoFor(-1), '1': rimGeoFor(1) };
+            CX5.wheelZ.forEach((wz, wi) => {
+                [-1, 1].forEach((sd) => {
+                    const pivot = new THREE.Group();
+                    pivot.position.set(sd * CX5.wheelX, CX5.wheelR, wz);
+                    const spin = new THREE.Group();
+                    spin.add(new THREE.Mesh(tireMerged, M.tire));
+                    spin.add(new THREE.Mesh(rimGeo[sd], M.silver));
+                    pivot.add(spin);
+                    group.add(pivot);
+                    wheels.push(spin);
+                    if (wi === 0) frontPivots.push(pivot);
+                });
             });
+            group.userData.wheels = wheels;
+            group.userData.frontPivots = frontPivots;
+            return group;
+        }
 
-            // 前下擾流與後分流器（深色，增加貼地感）
-            const splitter = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.1, 0.16), darkMat);
-            splitter.position.set(0, 0.16, 2.14);
-            group.add(splitter);
-            const diffuser = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.2, 0.12), darkMat);
-            diffuser.position.set(0, 0.18, -2.18);
-            group.add(diffuser);
+        // 車外視角：前輪跟著方向盤轉、四輪依實際移動距離滾動（只讀取車輛狀態，不寫回）
+        let cx5LastPos = null;
+        function updateCx5Visual() {
+            const ud = playerCarMesh && playerCarMesh.userData;
+            if (!ud || !ud.wheels) return;
+            const steerAngle = -THREE.MathUtils.clamp(car.steering / 0.07, -1, 1) * CX5.steerMax;
+            ud.frontPivots.forEach((p) => { p.rotation.y = steerAngle; });
+            if (cx5LastPos) {
+                const d = Math.hypot(car.position.x - cx5LastPos.x, car.position.z - cx5LastPos.z);
+                if (d < 2) {
+                    const s = (car.speed >= 0 ? 1 : -1) * d / CX5.wheelR;
+                    ud.wheels.forEach((w) => { w.rotation.x += s; });
+                }
+            }
+            cx5LastPos = { x: car.position.x, z: car.position.z };
+        }
 
+
+        // 玩家第一人稱：CX-5 長引擎蓋（含兩側翼子板稜線）、儀表台、A 柱；位姿於 update3DCamera 逐幀同步
+        let playerHood = null;
+        function createPlayerHood() {
+            const group = new THREE.Group();
+            const M = cx5Materials();
+            const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+
+            // 引擎蓋（同車外輪廓前段，含車頭收窄）
+            const hoodGeo = cx5Taper(cx5Extrude(
+                [[0.9, 0.98], [0.95, 1.06], [1.5, 1.01], [2.02, 0.95], [2.17, 0.9], [2.27, 0.8], [2.27, 0.7], [0.9, 0.7]],
+                CX5.halfW * 2, 0.04), cx5BodyTaper);
+            const hoodParts = [hoodGeo];
+            // 翼子板稜線（引擎蓋兩側略隆起，順著引擎蓋前傾）
+            [-1, 1].forEach((sd) => hoodParts.push(gfxPart(box(0.2, 0.035, 1.05), sd * 0.7, 1.03, 1.5, 0.11)));
+            group.add(new THREE.Mesh(gfxMerge(hoodParts), M.hoodPaint));
+
+            // 儀表台（深色軟質）＋ 前擋下緣深色飾條
+            const dashParts = [
+                gfxPart(box(1.8, 0.2, 0.5), 0, 1.0, 0.72),
+                gfxPart(box(1.7, 0.03, 0.12), 0, 1.085, 0.95)
+            ];
+            // A 柱：由前擋下緣斜向上到車頂前緣（內側深灰飾板）。攝影機在車寬 0.6m 處，A 柱略往外放，
+            // 讓它落在畫面右側約 20～35°，不擋前方路口與號誌
+            const aBase = [1.3, 1.1], aTop = [0.3, 1.66];
+            const aLen = Math.hypot(aBase[0] - aTop[0], aTop[1] - aBase[1]);
+            [-1, 1].forEach((sd) => {
+                dashParts.push(gfxPart(box(0.05, aLen, 0.06), sd * 1.08, (aBase[1] + aTop[1]) / 2, (aBase[0] + aTop[0]) / 2,
+                    -Math.atan2(aBase[0] - aTop[0], aTop[1] - aBase[1]), 0, 0));
+                dashParts.push(gfxPart(box(0.32, 0.07, 1.0), sd * 1.0, 1.07, 0.85));   // 車門上緣（A 柱落點）
+            });
+            group.add(new THREE.Mesh(gfxMerge(dashParts), M.interior));
             return group;
         }
 
@@ -1704,24 +2007,13 @@
                 [38, -22, 10, 9, 3, 0xfef3c7, 'z+'],
                 [-45, -21, 9, 8, 2, 0xf1f5f9, 'z+']
             ];
+            gfxBuildingSpecs = buildingSpecs;
             buildingSpecs.forEach(([x, z, w, d, floors, color, facing]) => {
                 scene.add(createBuilding(x, z, w, d, floors, color, facing));
             });
 
-            // 雲朵（扁平白球群，位於霧可見範圍內）
-            const cloudMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.92, fog: false });
-            const cloudPositions = [[60, 70, -90], [-80, 65, 40], [30, 78, 120], [-120, 82, -60], [110, 62, 55]];
-            cloudPositions.forEach(([cx, cy, cz]) => {
-                const cloud = new THREE.Group();
-                [[0, 0, 0, 7], [6, -1, 2, 5], [-6, -1, -1, 5.5]].forEach(([ox, oy, oz, r]) => {
-                    const puff = new THREE.Mesh(new THREE.SphereGeometry(r, gfxSeg(20), gfxSeg(14)), cloudMat);
-                    puff.position.set(ox, oy, oz);
-                    cloud.add(puff);
-                });
-                cloud.position.set(cx, cy, cz);
-                cloud.scale.y = 0.45;
-                scene.add(cloud);
-            });
+            // 雲朵：合併成單一 mesh（見 buildMergedClouds）
+            buildMergedClouds();
 
             // 西側海面 + 沙灘帶（沖繩海岸感）
             const ocean = new THREE.Mesh(
@@ -1782,29 +2074,298 @@
         }
 
 
-        // Build Palm trees
-        function createPalmTree(x, z) {
-            const group = new THREE.Group();
-            group.position.set(x, 0, z);
+        // ===== 第二輪環境優化（2026-11-22）：全部用 InstancedMesh／合併幾何，盡量不增加 draw call =====
+        let gfxBuildingSpecs = [];
+        const GFX_ENV = {
+            shrubCount: GFX_IS_TOUCH ? 140 : 240,
+            westLimit: -90     // 西側 x < -90 是沙灘與海，不放植栽與電線桿
+        };
 
-            const trunkGeo = new THREE.CylinderGeometry(0.15, 0.35, 6, gfxSeg(12), 4);
-            const trunkMat = new THREE.MeshStandardMaterial({ color: 0x78350f });
-            const trunk = new THREE.Mesh(trunkGeo, trunkMat);
-            trunk.position.y = 3;
-            trunk.castShadow = true;
-            group.add(trunk);
+        // InstancedMesh 分區：依道路方向（東西南北）與距離分塊，每塊有自己的包圍球，
+        // 讓攝影機與陰影相機都能把看不到的區塊整塊剔除（r128 的 InstancedMesh 不會自動算全部 instance 的包圍範圍）
+        function gfxAddInstanced(geo, mat, items, opts) {
+            geo.computeBoundingSphere();
+            const gr = geo.boundingSphere.radius + geo.boundingSphere.center.length();
+            const buckets = new Map();
+            items.forEach((it) => {
+                const x = it.matrix.elements[12], z = it.matrix.elements[14];
+                const arm = Math.abs(x) > Math.abs(z) ? (x > 0 ? 'E' : 'W') : (z > 0 ? 'S' : 'N');
+                const k = arm + Math.min(3, Math.floor(Math.max(Math.abs(x), Math.abs(z)) / 45));
+                if (!buckets.has(k)) buckets.set(k, []);
+                buckets.get(k).push(it);
+            });
+            buckets.forEach((list) => {
+                const g = new THREE.BufferGeometry();
+                Object.keys(geo.attributes).forEach((a) => g.setAttribute(a, geo.attributes[a]));
+                if (geo.index) g.setIndex(geo.index);
+                const im = new THREE.InstancedMesh(g, mat, list.length);
+                const pts = [];
+                let maxS = 1;
+                list.forEach((it, i) => {
+                    im.setMatrixAt(i, it.matrix);
+                    if (it.color) im.setColorAt(i, it.color);
+                    const e = it.matrix.elements;
+                    pts.push(new THREE.Vector3(e[12], e[13], e[14]));
+                    maxS = Math.max(maxS, Math.hypot(e[0], e[1], e[2]), Math.hypot(e[4], e[5], e[6]), Math.hypot(e[8], e[9], e[10]));
+                });
+                const sph = new THREE.Sphere().setFromPoints(pts);
+                sph.radius += gr * maxS;
+                g.boundingSphere = sph;
+                im.castShadow = !!opts.cast;
+                im.receiveShadow = true;
+                scene.add(im);
+            });
+        }
 
-            const leafGeo = new THREE.ConeGeometry(2, 1.2, gfxSeg(10));
-            const leafMat = new THREE.MeshStandardMaterial({ color: 0x166534 });
-            for (let i = 0; i < 4; i++) {
-                const leaf = new THREE.Mesh(leafGeo, leafMat);
-                leaf.position.set(Math.sin(i) * 0.4, 5.8, Math.cos(i) * 0.4);
-                leaf.rotation.x = 0.4;
-                leaf.rotation.y = i * Math.PI / 2;
-                group.add(leaf);
+        // 棕櫚樹：樹幹（環節＋微彎）與下垂羽狀葉冠，皆為分區 InstancedMesh（原本每棵 5 個 mesh）
+        function cx5PalmGeometries() {
+            const H = 6.2;
+            const trunk = new THREE.CylinderGeometry(0.15, 0.3, H, gfxSeg(9), 9);
+            const tp = trunk.attributes.position;
+            for (let i = 0; i < tp.count; i++) {
+                const h = tp.getY(i) + H / 2;
+                const ring = 1 + 0.07 * Math.max(0, Math.sin(h * 9));
+                tp.setX(i, tp.getX(i) * ring + 0.35 * Math.pow(h / H, 2));
+                tp.setZ(i, tp.getZ(i) * ring);
+                tp.setY(i, h);
             }
+            trunk.computeVertexNormals();
 
-            return group;
+            // 羽狀葉：長 3m 的帶狀面，先上揚後下垂，中央 V 形摺線，末端變窄
+            const frond = new THREE.PlaneGeometry(0.9, 3.0, 2, 6);
+            const fp = frond.attributes.position;
+            for (let i = 0; i < fp.count; i++) {
+                const l = (fp.getY(i) + 1.5) / 3.0;
+                const w = fp.getX(i) * (1 - 0.85 * l);
+                fp.setXYZ(i, l * 2.7, 0.55 * l - 1.5 * l * l - Math.abs(w) * 0.35, w);
+            }
+            frond.computeVertexNormals();
+            const parts = [];
+            const n = 9;
+            const leafA = gfxLin(0x2f6b2a), leafB = gfxLin(0x4d7f2c);
+            for (let k = 0; k < n; k++) {
+                const yaw = (k / n) * Math.PI * 2 + (k % 2) * 0.2;
+                const tilt = (k % 3 === 0) ? 0.25 : -0.05;
+                parts.push(gfxPart(frond, 0, 0, 0, 0, yaw, tilt, 1, 1, 1, k % 2 ? leafA : leafB));
+            }
+            const nut = new THREE.SphereGeometry(0.13, 6, 4);
+            [[0.18, -0.25, 0], [-0.1, -0.28, 0.15], [-0.05, -0.27, -0.17]].forEach(([x, y, z]) => parts.push(gfxPart(nut, x, y, z, 0, 0, 0, 1, 1, 1, gfxLin(0x6b4a1f))));
+            return { trunk, crown: gfxMerge(parts), H };
+        }
+
+        function buildPalmGrove(positions) {
+            const { trunk, crown, H } = cx5PalmGeometries();
+            const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8a6a4a, roughness: 0.95 });
+            const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.85, side: THREE.DoubleSide });
+            const rnd = gfxRand(1122);
+            const q = new THREE.Quaternion(), e = new THREE.Euler();
+            const off = new THREE.Matrix4().makeTranslation(0.35, H - 0.05, 0);
+            const trunks = [], crowns = [];
+            positions.forEach(([x, z]) => {
+                const s = 0.85 + rnd() * 0.3;
+                e.set(0, rnd() * Math.PI * 2, 0);
+                q.setFromEuler(e);
+                const m = new THREE.Matrix4().compose(new THREE.Vector3(x, 0, z), q, new THREE.Vector3(s, s, s));
+                trunks.push({ matrix: m });
+                crowns.push({ matrix: m.clone().multiply(off), color: new THREE.Color(0.85 + rnd() * 0.25, 0.9 + rnd() * 0.15, 0.85 + rnd() * 0.2) });
+            });
+            gfxAddInstanced(trunk, trunkMat, trunks, { cast: true });
+            gfxAddInstanced(crown, crownMat, crowns, { cast: true });
+        }
+
+        // 路邊灌木叢（低多邊形、平面著色）＋ 九重葛花叢；一個 InstancedMesh
+        function buildShrubs(avoid) {
+            const geo = new THREE.IcosahedronGeometry(1, 1);
+            const p = geo.attributes.position;
+            for (let i = 0; i < p.count; i++) {
+                const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+                const k = 0.82 + 0.3 * gfxHash(Math.round(x * 50) + 500, Math.round(y * 50) * 7 + Math.round(z * 50) + 900, 5);
+                p.setXYZ(i, x * k, Math.max(-0.25, y) * k, z * k);
+            }
+            geo.translate(0, 0.25, 0);
+            geo.computeVertexNormals();
+            const shrubMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, flatShading: true });
+            const items = [];
+            const rnd = gfxRand(2211);
+            const greens = [0x3f6b2e, 0x4b7a33, 0x2f5a2a, 0x5a8a3a].map(gfxLin);
+            const flowers = [0xc0267a, 0xd9468f, 0xe0603a].map(gfxLin);   // 九重葛、扶桑花
+            const q = new THREE.Quaternion(), e = new THREE.Euler();
+            const ok = (x, z) => {
+                if (x < GFX_ENV.westLimit) return false;
+                if (Math.abs(x) < 14 && Math.abs(z) < 14) return false;
+                for (const [ax, az, r] of avoid) if ((x - ax) * (x - ax) + (z - az) * (z - az) < r * r) return false;
+                for (const [bx, bz, w, d] of gfxBuildingSpecs) if (Math.abs(x - bx) < w / 2 + 0.6 && Math.abs(z - bz) < d / 2 + 0.6) return false;
+                return true;
+            };
+            let n = 0, guard = 0;
+            while (n < GFX_ENV.shrubCount && guard++ < 8000) {
+                const along = 14 + rnd() * 150, side = rnd() < 0.5 ? -1 : 1, dir = rnd() < 0.5 ? -1 : 1;
+                const off = 11.9 + rnd() * 2.6;
+                const ns = rnd() < 0.55;
+                const x = ns ? side * off : dir * along, z = ns ? dir * along : side * off;
+                if (!ok(x, z)) continue;
+                const s = 0.45 + rnd() * 0.55;
+                e.set(0, rnd() * Math.PI, 0);
+                q.setFromEuler(e);
+                const m = new THREE.Matrix4().compose(new THREE.Vector3(x, 0, z), q, new THREE.Vector3(s * (1 + rnd() * 0.6), s * (0.7 + rnd() * 0.4), s * (1 + rnd() * 0.6)));
+                const f = rnd() < 0.12;
+                const base = f ? flowers[Math.floor(rnd() * flowers.length)] : greens[Math.floor(rnd() * greens.length)];
+                const v = 0.85 + rnd() * 0.3;
+                items.push({ matrix: m, color: new THREE.Color(base[0] * v, base[1] * v, base[2] * v) });
+                n++;
+            }
+            gfxAddInstanced(geo, shrubMat, items, { cast: false });   // 灌木矮小，不投影以節省陰影成本
+        }
+
+        // 沖繩電線桿（水泥桿＋橫擔＋礙子）與下垂電線
+        function buildUtilityPoles() {
+            const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+            const ins = new THREE.CylinderGeometry(0.05, 0.06, 0.16, 8);
+            const poleGeo = gfxMerge([
+                gfxPart(new THREE.CylinderGeometry(0.12, 0.17, 9.6, gfxSeg(10)), 0, 4.8, 0),
+                gfxPart(box(1.8, 0.12, 0.12), 0, 8.6, 0),
+                gfxPart(box(0.08, 0.6, 0.08), 0.45, 8.35, 0, 0, 0, 0.9),
+                gfxPart(ins, -0.8, 8.74, 0), gfxPart(ins, 0, 8.74, 0), gfxPart(ins, 0.8, 8.74, 0),
+                gfxPart(new THREE.CylinderGeometry(0.28, 0.28, 0.7, gfxSeg(12)), -0.32, 7.6, 0.25)   // 變壓器
+            ]);
+            const ks = [20, 46, 72, 98, 124, 150];
+            const lines = [];   // 每條線：同一方向的電線桿序列 [{x, z, yaw}]
+            lines.push(ks.map((k) => ({ x: 11.4, z: k, yaw: 0 })));
+            lines.push(ks.map((k) => ({ x: 11.4, z: -k, yaw: 0 })));
+            lines.push(ks.map((k) => ({ x: k, z: 11.4, yaw: Math.PI / 2 })));
+            lines.push(ks.filter((k) => -k >= GFX_ENV.westLimit).map((k) => ({ x: -k, z: 11.4, yaw: Math.PI / 2 })));
+            const all = [].concat(...lines);
+            const q = new THREE.Quaternion(), e = new THREE.Euler();
+            const poles = all.map((p) => {
+                e.set(0, p.yaw, 0); q.setFromEuler(e);
+                return { matrix: new THREE.Matrix4().compose(new THREE.Vector3(p.x, 0, p.z), q, new THREE.Vector3(1, 1, 1)) };
+            });
+            gfxAddInstanced(poleGeo, new THREE.MeshStandardMaterial({ color: 0xb9b6ad, roughness: 0.85 }), poles, { cast: true });
+
+            // 電線：相鄰兩桿之間 3 條，拋物線下垂 0.55m，全部合成一個 LineSegments
+            const v = [];
+            const segN = 10;
+            lines.forEach((ln) => {
+                for (let i = 0; i < ln.length - 1; i++) {
+                    const a = ln[i], b = ln[i + 1];
+                    [-0.8, 0, 0.8].forEach((o) => {
+                        const ax = a.x + Math.cos(a.yaw) * o, az = a.z - Math.sin(a.yaw) * o;
+                        const bx = b.x + Math.cos(b.yaw) * o, bz = b.z - Math.sin(b.yaw) * o;
+                        for (let s = 0; s < segN; s++) {
+                            const t0 = s / segN, t1 = (s + 1) / segN;
+                            const y0 = 8.82 - 0.55 * 4 * t0 * (1 - t0), y1 = 8.82 - 0.55 * 4 * t1 * (1 - t1);
+                            v.push(ax + (bx - ax) * t0, y0, az + (bz - az) * t0, ax + (bx - ax) * t1, y1, az + (bz - az) * t1);
+                        }
+                    });
+                }
+            });
+            const wGeo = new THREE.BufferGeometry();
+            wGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(v), 3));
+            const wMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+            setLinHex(wMat.color, 0x2a2c30);
+            const wires = new THREE.LineSegments(wGeo, wMat);
+            wires.userData.gfxSkip = true;
+            scene.add(wires);
+            return all.map((p) => [p.x, p.z, 1.2]);
+        }
+
+        // 沖繩建築屋頂：部分 2 層樓改紅瓦四坡屋頂（白色灰縫），其餘平頂加水塔
+        function buildRooftops() {
+            const c = document.createElement('canvas');
+            c.width = c.height = 128;
+            const g = c.getContext('2d');
+            for (let r = 0; r < 8; r++) {
+                for (let k = 0; k < 8; k++) {
+                    const t = gfxHash(r, k, 7);
+                    g.fillStyle = `rgb(${170 + t * 40 | 0},${62 + t * 22 | 0},${40 + t * 12 | 0})`;
+                    g.fillRect(k * 16 + (r % 2) * 8, r * 16, 16, 16);
+                    g.fillRect(k * 16 + (r % 2) * 8 - 128, r * 16, 16, 16);
+                }
+                g.fillStyle = '#ece6da';
+                g.fillRect(0, r * 16 + 13, 128, 3);       // 白色灰泥縫（沖繩赤瓦特色）
+            }
+            const tileTex = gfxToTexture(c, true);
+            const roofParts = [], tankParts = [];
+            const pyramid = new THREE.ConeGeometry(1, 1, 4, 1);
+            pyramid.rotateY(Math.PI / 4);
+            const tank = new THREE.CylinderGeometry(0.55, 0.55, 1.0, gfxSeg(16));
+            const leg = new THREE.BoxGeometry(0.08, 0.6, 0.08);
+            gfxBuildingSpecs.forEach(([x, z, w, d, floors], i) => {
+                const h = floors * 2.6;
+                if (floors === 2 && i % 2 === 0) {
+                    const rh = 1.5;
+                    roofParts.push(gfxPart(pyramid, x, h + 0.3 + rh / 2, z, 0, 0, 0, (w + 0.9) / 1.414, rh, (d + 0.9) / 1.414));
+                } else {
+                    const tx = x + (gfxHash(i, 3, 5) - 0.5) * w * 0.4, tz = z + (gfxHash(i, 4, 5) - 0.5) * d * 0.4;
+                    tankParts.push(gfxPart(tank, tx, h + 0.3 + 0.6 + 0.5, tz));
+                    [[-0.35, -0.35], [0.35, -0.35], [-0.35, 0.35], [0.35, 0.35]].forEach(([lx, lz]) => tankParts.push(gfxPart(leg, tx + lx, h + 0.6, tz + lz)));
+                }
+            });
+            if (roofParts.length) {
+                const roofGeo = gfxMerge(roofParts);
+                const tex = tileTex.clone(); tex.repeat.set(3, 3); tex.needsUpdate = true;
+                scene.add(new THREE.Mesh(roofGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, map: tex, roughness: 0.8 })));
+            }
+            if (tankParts.length) scene.add(new THREE.Mesh(gfxMerge(tankParts), new THREE.MeshStandardMaterial({ color: 0xd9dcd6, roughness: 0.5, metalness: 0.3 })));
+        }
+
+        // 遠景：兩層丘陵剪影（東、南、北三面；西側是海），單一合併幾何，靠霧自然淡出
+        function buildDistantHills() {
+            const v = [], cols = [];
+            const layers = [[160, 16, 0x4f6b45, 11], [270, 30, 0x46636e, 23]];
+            layers.forEach(([R, amp, hex, seed]) => {
+                const lc = gfxLin(hex);
+                const N = 120;
+                for (let i = 0; i < N; i++) {
+                    const a0 = (i / N) * Math.PI * 2, a1 = ((i + 1) / N) * Math.PI * 2;
+                    const x0 = Math.cos(a0) * R, z0 = Math.sin(a0) * R, x1 = Math.cos(a1) * R, z1 = Math.sin(a1) * R;
+                    if (Math.min(x0, x1) < -110) continue;
+                    // 多頻雜訊 + 尖峰化（pow）做出起伏的山稜線，避免看起來像一道平頂牆
+                    const hh = (a) => amp * (0.12 + 1.1 * Math.pow(gfxFbm(a / (Math.PI * 2) * 512, seed * 7, 512, [5, 11, 23, 47], seed), 1.8));
+                    const h0 = hh(a0), h1 = hh(a1);
+                    v.push(x0, -1, z0, x1, -1, z1, x1, h1, z1, x0, -1, z0, x1, h1, z1, x0, h0, z0);
+                    for (let k = 0; k < 6; k++) cols.push(...lc);
+                }
+            });
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(v), 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols), 3));
+            const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, side: THREE.DoubleSide });
+            const hills = new THREE.Mesh(geo, mat);
+            scene.add(hills);
+        }
+
+        // 雲：原本 5 朵 × 3 球（15 個 mesh）合併為 1 個 mesh，並增加到 9 朵、層次更多
+        function buildMergedClouds() {
+            const puff = new THREE.SphereGeometry(1, gfxSeg(12), gfxSeg(8));
+            const rnd = gfxRand(77);
+            const parts = [];
+            const spots = [[60, 70, -90], [-80, 65, 40], [30, 78, 120], [-120, 82, -60], [110, 62, 55], [150, 74, -140], [-40, 86, -170], [-160, 70, 150], [90, 90, 200]];
+            spots.forEach(([cx, cy, cz]) => {
+                const k = 4 + Math.floor(rnd() * 3);
+                for (let i = 0; i < k; i++) {
+                    const r = 4 + rnd() * 4;
+                    parts.push(gfxPart(puff, cx + (rnd() - 0.5) * 18, cy + (rnd() - 0.5) * 2, cz + (rnd() - 0.5) * 8, 0, 0, 0, r, r * 0.45, r));
+                }
+            });
+            const cloudMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.92, fog: false });
+            scene.add(new THREE.Mesh(gfxMerge(parts), cloudMat));
+        }
+
+        // 第二輪環境：植栽、電線桿、屋頂、遠景
+        function buildEnvExtras() {
+            const palms = [];
+            for (let i = -160; i <= 160; i += 32) {
+                if (Math.abs(i) > 16) {
+                    palms.push([-12, i], [12, i], [-16, i], [16, i]);
+                    if (i >= GFX_ENV.westLimit) palms.push([i, -12.6], [i, 12.6]);
+                }
+            }
+            buildPalmGrove(palms);
+            const poleAvoid = buildUtilityPoles();
+            buildShrubs(palms.map(([x, z]) => [x, z, 1.0]).concat(poleAvoid));
+            buildRooftops();
+            buildDistantHills();
         }
 
 
@@ -2516,6 +3077,7 @@
             if (playerCarMesh) {
                 playerCarMesh.position.set(car.position.x, 0, car.position.z);
                 playerCarMesh.rotation.y = Math.PI / 2 - car.angle;
+                updateCx5Visual();
             }
 
             if (cameraMode === 'chase') {
