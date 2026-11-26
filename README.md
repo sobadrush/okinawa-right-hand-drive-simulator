@@ -6,6 +6,8 @@
 
 ![遊戲畫面：切換到車外第三人稱視角](readme_img/game_02.png)
 
+![遊戲畫面：紅色 Mazda CX-5 前 3/4 車外視角](readme_img/game_03.png)
+
 ## 立即體驗
 
 👉 [https://sobadrush.github.io/okinawa-right-hand-drive-simulator/](https://sobadrush.github.io/okinawa-right-hand-drive-simulator/)
