@@ -1,11 +1,25 @@
 <!DOCTYPE html>
+<!-- 沖繩右駕模擬器 — 升級版（index-upgraded.html）
+     Three.js r128 UMD → 0.170.0 ES module（importmap + jsdelivr，GitHub Pages 可直接載入）
+     環境：Canvas 假 HDR → 官方 Sky + PMREM（可見天空仍保留原自訂積雲 Shader 天空球）
+     玩法不動：關卡、號誌、駕駛物理、評分、HUD 邏輯與原本完全相同；CX-5 尺寸 4.55×1.84m、軸距 2.7m 不變。
+     原始檔見 index.html；此檔未推上 GitHub，需 Roger 在 GitHub Pages 上手動實測後再決定是否合併。
+-->
 <html lang="zh-TW">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>沖繩第一人稱右駕模擬器</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- Three.js 0.170.0（升級版）：importmap + ES module。GitHub Pages 可直接載入，無需打包。 -->
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        }
+    }
+    </script>
     <style>
         body { font-family: 'Inter', system-ui, sans-serif; background-color: #0f172a; overflow: hidden; }
         #canvasContainer { position: relative; width: 100%; height: 100vh; }
@@ -350,7 +364,13 @@
         </div>
     </div>
 
-    <script>
+    <script type="module">
+import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
+
+// Three.js 0.170.0：ColorManagement 預設開啟，setHex() 已把 sRGB 轉成線性工作色，
+// 故 r128 時代的手動 convertSRGBToLinear() 必須全部移除，否則會二次轉換、整體變暗。
+THREE.ColorManagement.enabled = true;
         // System & Three.js graphics contexts
         let scene, camera, renderer, clock;
         let isInitialized = false;
@@ -1138,10 +1158,13 @@
         function gfxSeg(n) { return Math.max(6, Math.round(n * GFX.segScale)); }
         let gfxSun = null;
         let gfxSkyDome = null;
+        let gfxSkyEnvRT = null; // Sky PMREM 環境貼圖（官方 Sky 生成，非 Canvas 假 HDR）
+        let gfxSkyEnv = null;   // 僅供 PMREM 用的 Sky 實例（不加入主場景）
         let gfxTex = null;
 
-        // r128 沒有 ColorManagement：sRGB 輸出時把 hex 色轉成線性，確保顯示色與原設計一致
-        function setLinHex(color, hex) { color.setHex(hex).convertSRGBToLinear(); }
+        // r170 ColorManagement 已開啟：setHex() 會自動把 sRGB 轉成線性工作色，
+        // 不可再手動 convertSRGBToLinear()（會二次轉換變暗）。此函式保留簽名供號誌燈等沿用。
+        function setLinHex(color, hex) { color.setHex(hex); }
 
         // 可平鋪（tileable）value noise
         function gfxHash(ix, iy, seed) {
@@ -1189,7 +1212,7 @@
             t.generateMipmaps = true;
             t.minFilter = THREE.LinearMipmapLinearFilter;
             t.magFilter = THREE.LinearFilter;
-            if (isColor) t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace; // bump/粗糙貼圖保持線性
             return t;
         }
         function gfxRepeat(tex, rx, ry) {
@@ -1322,57 +1345,31 @@
             gfxSkyDome.userData.gfxSkip = true;
             scene.add(gfxSkyDome);
 
-            // 高解析全景 IBL 環境反射貼圖（藍天 + 立體白雲高光帶 + 太陽亮點 + 建築剪影 + 柏油路面），
-            // 讓 CX-5 魂動紅雙層清漆、車窗玻璃、鍍鉻飛翼與海面擁有極度真實的自然反光！
+            // 真實環境（升級版）：Three.js 官方 Sky + PMREM。
+            // 做法：可見天空仍保留原本帶積雲的自訂 Shader 天空球（雲是它畫的，Sky 沒有雲），
+            // 但 scene.environment 改由官方 Sky 生成——在一個獨立的臨時場景放 Sky，
+            // 以太陽方向 GFX.sunOffset 對齊現有陽光，用 PMREM 轉成環境貼圖。
+            // 這樣魂動紅車漆、玻璃、鍍鉻、海洋反射的是真實天空／太陽，而不是 Canvas 畫的假漸層。
+            // 注意：PMREM 的 fromScene() 預設 far=100，所以 Sky 縮放必須 <100（這裡用 90），
+            // 不能用官方範例的 450000，否則會被裁掉、環境全黑。
             try {
-                const c = document.createElement('canvas');
-                c.width = 512; c.height = 256;
-                const g = c.getContext('2d');
-                // 上半球：沖繩藍天漸層
-                const skyG = g.createLinearGradient(0, 0, 0, 132);
-                skyG.addColorStop(0.0, '#144aa0');
-                skyG.addColorStop(0.45, '#478fd9');
-                skyG.addColorStop(0.85, '#b9dff4');
-                skyG.addColorStop(1.0, '#eaf5fb');
-                g.fillStyle = skyG;
-                g.fillRect(0, 0, 512, 132);
-                // 模擬天空柔雲高光條（在車身肩線上拉出迷人的亮白反射流動光帶！）
-                g.fillStyle = 'rgba(255,255,255,0.55)';
-                [[70, 58, 95, 18], [210, 44, 130, 22], [390, 62, 110, 20], [310, 82, 85, 14], [140, 92, 70, 12]].forEach(([x, y, rx, ry]) => {
-                    g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2); g.fill();
-                });
-                // 明亮太陽高光盤
-                const sunG = g.createRadialGradient(140, 58, 2, 140, 58, 42);
-                sunG.addColorStop(0, 'rgba(255,252,235,1.0)');
-                sunG.addColorStop(0.35, 'rgba(255,244,210,0.65)');
-                sunG.addColorStop(1, 'rgba(255,244,210,0.0)');
-                g.fillStyle = sunG;
-                g.fillRect(90, 10, 100, 100);
-                // 下半球：明亮自然柏油灰 + 街道亮部反光（避免車身下半部反射過暗發黑！）
-                const gndG = g.createLinearGradient(0, 128, 0, 256);
-                gndG.addColorStop(0.0, '#9eb49e');
-                gndG.addColorStop(0.16, '#848b92');
-                gndG.addColorStop(0.50, '#626970');
-                gndG.addColorStop(1.0, '#464d54');
-                g.fillStyle = gndG;
-                g.fillRect(0, 128, 512, 128);
-                // 地平線陽光反光帶與建築剪影，讓車側 KODO 曲面拉出迷人流線高光
-                g.fillStyle = 'rgba(248,252,255,0.65)';
-                g.fillRect(0, 122, 512, 10);
-                g.fillStyle = 'rgba(235,240,245,0.52)';
-                [28, 92, 185, 290, 365, 445].forEach((bx, i) => {
-                    g.fillRect(bx, 110 - (i % 3) * 8, 28 + (i % 2) * 14, 18 + (i % 3) * 8);
-                });
-                const envTex = new THREE.CanvasTexture(c);
-                envTex.mapping = THREE.EquirectangularReflectionMapping;
-                envTex.encoding = THREE.sRGBEncoding;
+                const sunDir = new THREE.Vector3(...GFX.sunOffset).normalize();
+                const skyScene = new THREE.Scene();
+                const sky = new Sky();
+                sky.scale.setScalar(90);
+                sky.material.uniforms.turbidity.value = 6;      // 沖繩晴空：低濁度、清澈
+                sky.material.uniforms.rayleigh.value = 1.8;     // 藍天散射
+                sky.material.uniforms.mieCoefficient.value = 0.003;
+                sky.material.uniforms.mieDirectionalG.value = 0.85;
+                sky.material.uniforms.sunPosition.value.copy(sunDir);
+                skyScene.add(sky);
+                gfxSkyEnv = sky;
                 const pmrem = new THREE.PMREMGenerator(renderer);
-                pmrem.compileEquirectangularShader();
-                scene.environment = pmrem.fromEquirectangular(envTex).texture;
+                gfxSkyEnvRT = pmrem.fromScene(skyScene, 0.04);
+                scene.environment = gfxSkyEnvRT.texture;
                 pmrem.dispose();
-                envTex.dispose();
             } catch (e) {
-                console.warn('Environment map skipped:', e);
+                console.warn('Sky environment map skipped:', e);
             }
         }
 
@@ -1397,10 +1394,10 @@
                     if (!m || m.isShaderMaterial) return;
                     if (m.isMeshStandardMaterial) isStandard = true;
                     if (m.userData.gfxDone) return;
-                    if (m.color) m.color.convertSRGBToLinear();
-                    if (m.emissive) m.emissive.convertSRGBToLinear();
+                    // r170：m.color / m.emissive 已由 ColorManagement 以線性儲存，
+                    // 不可再 convertSRGBToLinear()（r128 的舊寫法會讓整場變暗）。
                     if (m.map) {
-                        m.map.encoding = THREE.sRGBEncoding;
+                        m.map.colorSpace = THREE.SRGBColorSpace;
                         m.map.anisotropy = GFX.aniso;
                         m.map.needsUpdate = true;
                     }
@@ -1424,17 +1421,14 @@
         // Setup Three.js environment
         function init3D() {
             const container = document.getElementById('canvasContainer');
-            if (typeof THREE === 'undefined') {
-                console.error("Three.js is not loaded.");
-                return false;
-            }
+            // r170：THREE 由 ES module import 取得，不再是 UMD 全域；載入失敗會在 import 階段就報錯。
 
             try {
                 scene = new THREE.Scene();
-                // 背景與霧色 = 天空球地平線色（r128 霧在色彩編碼之後套用，故用原始 sRGB 值）
+                // 背景與霧色 = 天空球地平線色（r170 ColorManagement 下 hex 會自動轉線性）
                 scene.background = new THREE.Color(GFX.skyHorizon);
                 // 柔和海島空氣透視霧，遠處建築與山巒自然淡入藍白晴空
-                scene.fog = new THREE.FogExp2(GFX.skyHorizon, 0.0044);
+                scene.fog = new THREE.FogExp2(GFX.skyHorizon, 0.0038); // Sky 更亮，霧稍淡，遠山才不會被吃掉
 
                 const aspect = container.clientWidth / container.clientHeight;
                 camera = new THREE.PerspectiveCamera(getBaseFov(aspect), aspect, 0.1, 1000);
@@ -1445,23 +1439,22 @@
                 renderer.setSize(container.clientWidth, container.clientHeight);
                 renderer.shadowMap.enabled = true;
                 // 擬真渲染：sRGB 輸出 + ACES 電影色調 + 柔邊陰影
-                renderer.outputEncoding = THREE.sRGBEncoding;
+                renderer.outputColorSpace = THREE.SRGBColorSpace;
                 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-                renderer.toneMappingExposure = 0.98;
+                renderer.toneMappingExposure = 1.05; // r170 物理燈光 + Sky 環境光後重新校準
                 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-                renderer.physicallyCorrectLights = false;
                 GFX.aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
                 clock = new THREE.Clock();
 
                 // Lighting：清澈天空藍 / 溫暖柏油草地反光半球光 + 微量環境補光
-                const hemiLight = new THREE.HemisphereLight(0xc2e2ff, 0x6b6f55, 0.62);
+                const hemiLight = new THREE.HemisphereLight(0xc2e2ff, 0x6b6f55, 0.85); // r170 物理燈光：半球光強度上調
                 scene.add(hemiLight);
-                const ambientLight = new THREE.AmbientLight(0xfffaf0, 0.08);
+                const ambientLight = new THREE.AmbientLight(0xfffaf0, 0.10);
                 scene.add(ambientLight);
 
                 // 沖繩晴朗陽光：自然微暖色溫，陰影相機跟隨玩家車提供銳利柔邊陰影
-                const sunLight = new THREE.DirectionalLight(0xfff0d4, 2.65);
+                const sunLight = new THREE.DirectionalLight(0xfff0d4, 3.2); // r170 物理燈光：沖繩正午陽光上調
                 sunLight.position.set(...GFX.sunOffset);
                 sunLight.castShadow = true;
                 sunLight.shadow.mapSize.set(GFX.shadowMapSize, GFX.shadowMapSize);
@@ -1479,6 +1472,7 @@
                 gfxSun = sunLight;
 
                 setupGfxSkyAndEnvironment();
+                scene.environmentIntensity = 0.85; // r170：環境光總強度，避免 Sky IBL 把車漆洗太亮
 
                 // Dynamically build textures
                 stopTextTexture = createStopTextTexture();
@@ -1518,9 +1512,11 @@
             // N-S Road & E-W Road planes
             // 柏油路面：高擬真骨料顆粒 + bump + 微粗糙反光（每 5m 一個 tile）
             const makeRoadMat = (rx, ry) => new THREE.MeshStandardMaterial({
-                color: 0xffffff, roughness: 0.86, metalness: 0.04,
+                color: 0xffffff, roughness: 0.78, metalness: 0.0,
                 map: gfxRepeat(tex.asphalt, rx, ry),
-                bumpMap: gfxRepeat(tex.asphaltBump, rx, ry), bumpScale: 0.018,
+                bumpMap: gfxRepeat(tex.asphaltBump, rx, ry), bumpScale: 0.022,
+                roughnessMap: gfxRepeat(tex.asphaltBump, rx, ry), // 升級版：同一張骨料圖當粗糙度變化，陽光下路面明暗不再均勻死板
+                envMapIntensity: 0.5, // 柏油微反光，保留一點天空反射但不變鏡面
                 polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
             });
 
@@ -1648,6 +1644,17 @@
             const bag = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.34, 0.14), bagMat);
             bag.position.set(0, 1.10, -0.16);
             group.add(bag);
+            // 升級版（視覺 only）：鴨舌帽 + 背包肩帶，行人不再是光頭圓柱人
+            const cap = new THREE.Mesh(new THREE.SphereGeometry(0.15, gfxSeg(16), gfxSeg(10), 0, Math.PI * 2, 0, Math.PI * 0.52), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.85 }));
+            cap.position.set(0, 1.57, 0);
+            group.add(cap);
+            const brim = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 0.10), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.85 }));
+            brim.position.set(0, 1.60, 0.14);
+            group.add(brim);
+            const strap = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.52, 0.02), bagMat);
+            strap.position.set(0.12, 1.10, 0.13);
+            strap.rotation.z = 0.18;
+            group.add(strap);
 
             [-0.10, 0.10].forEach((lx) => {
                 const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.062, 0.72, gfxSeg(14)), pantsMat);
@@ -1656,6 +1663,9 @@
                 const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.09, 0.22), shoeMat);
                 shoe.position.set(lx, 0.045, 0.04);
                 group.add(shoe);
+                const sole = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.02, 0.23), new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.9 }));
+                sole.position.set(lx, 0.01, 0.04);
+                group.add(sole);
             });
 
             return group;
@@ -1709,7 +1719,7 @@
         }
         // sRGB hex -> 線性 [r, g, b]（頂點色／instance 色用）
         function gfxLin(hex) {
-            const c = new THREE.Color(hex).convertSRGBToLinear();
+            const c = new THREE.Color(hex); // r170：ColorManagement 已自動轉線性
             return [c.r, c.g, c.b];
         }
         // 固定種子亂數（每次載入場景相同）
@@ -2021,7 +2031,7 @@
             g.font = 'bold 26px "Yu Gothic", "Meiryo", sans-serif'; g.fillText('わ', 38, 86);
             g.font = 'bold 62px "Arial", sans-serif'; g.fillText('12-34', 142, 86);
             cx5PlateTex = new THREE.CanvasTexture(c);
-            cx5PlateTex.encoding = THREE.sRGBEncoding;
+            cx5PlateTex.colorSpace = THREE.SRGBColorSpace;
             cx5PlateTex.anisotropy = 4;
             return cx5PlateTex;
         }
@@ -2046,20 +2056,50 @@
             const t = new THREE.CanvasTexture(c);
             t.wrapS = t.wrapT = THREE.RepeatWrapping;
             t.repeat.set(3.2, 2.2);
-            t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = THREE.SRGBColorSpace;
             t.anisotropy = 4;
             return t;
         }
 
+        // 車漆粗糙度變化貼圖（升級版）：128px 程序化雜訊，粗糙度在 0.16~0.28 間微變，
+        // 模擬真實烤漆的橘皮紋與金屬片不均；只做 roughnessMap，不動原本的 Flop 雙層色。
+        let cx5PaintRoughTex = null;
+        function cx5PaintRoughTexture() {
+            if (cx5PaintRoughTex) return cx5PaintRoughTex;
+            const c = document.createElement('canvas');
+            c.width = c.height = 128;
+            const g = c.getContext('2d');
+            const img = g.createImageData(128, 128);
+            for (let y = 0; y < 128; y++) {
+                for (let x = 0; x < 128; x++) {
+                    const n = gfxFbm(x, y, 128, [4, 8, 16, 32], 7);
+                    const flake = gfxHash(x, y, 5) > 0.992 ? 26 : 0; // 極少量金屬片亮點
+                    const v = Math.max(0, Math.min(255, Math.round(52 + (n - 0.5) * 46 + flake)));
+                    const i = (y * 128 + x) * 4;
+                    img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v; img.data[i + 3] = 255;
+                }
+            }
+            g.putImageData(img, 0, 0);
+            const t = new THREE.CanvasTexture(c);
+            t.wrapS = t.wrapT = THREE.RepeatWrapping;
+            t.colorSpace = THREE.NoColorSpace; // 粗糙度貼圖保持線性
+            cx5PaintRoughTex = t;
+            return t;
+        }
+
         // 魂動紅 46V 雙層金屬烤漆材質（深邃飽和寶石鮮紅 + 高亮清漆 + 溫潤酒紅陰影 Flop，絕不偏粉）
+        // r170 遷移：reflectivity 已移除，改用 specularIntensity / ior；roughnessMap 增加橘皮微變。
         function createSoulRedPaintMat(extraOpts) {
             const mat = new THREE.MeshPhysicalMaterial(Object.assign({
                 color: 0x8c0912,
                 metalness: 0.62,
                 roughness: 0.20,
+                roughnessMap: cx5PaintRoughTexture(),
                 clearcoat: 1.0,
                 clearcoatRoughness: 0.045,
-                reflectivity: 1.0
+                specularIntensity: 1.0,
+                ior: 1.5,
+                envMapIntensity: 1.25
             }, extraOpts || {}));
             mat.onBeforeCompile = (shader) => {
                 shader.fragmentShader = shader.fragmentShader.replace(
@@ -2097,7 +2137,7 @@
             cx5TireTex = new THREE.CanvasTexture(c);
             cx5TireTex.wrapS = cx5TireTex.wrapT = THREE.RepeatWrapping;
             cx5TireTex.repeat.set(1, 6);
-            cx5TireTex.encoding = THREE.sRGBEncoding;
+            cx5TireTex.colorSpace = THREE.SRGBColorSpace;
             return cx5TireTex;
         }
 
@@ -2114,7 +2154,7 @@
                 alloyDark: new THREE.MeshStandardMaterial({ color: 0x262a31, roughness: 0.28, metalness: 0.85 }),
                 brakeDisc: new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.34, metalness: 0.92 }),
                 caliper: new THREE.MeshStandardMaterial({ color: 0x525862, roughness: 0.4, metalness: 0.7 }),
-                glass: new THREE.MeshPhysicalMaterial({ color: 0x0f1822, roughness: 0.04, metalness: 0.82, clearcoat: 1.0, clearcoatRoughness: 0.03, side: THREE.DoubleSide }),
+                glass: new THREE.MeshPhysicalMaterial({ color: 0x0e1a26, roughness: 0.03, metalness: 0.25, clearcoat: 1.0, clearcoatRoughness: 0.02, specularIntensity: 1.2, ior: 1.52, envMapIntensity: 1.8, side: THREE.DoubleSide }), // 升級版：金屬度 0.82→0.25（玻璃不是金屬），靠 Sky 環境反射呈現透光感；不用 transmission，避免看到空心車體
                 tire: new THREE.MeshStandardMaterial({ color: 0x1a1c20, roughness: 0.88, map: cx5TireTexture(), bumpMap: cx5TireTexture(), bumpScale: 0.008 }),
                 led: new THREE.MeshBasicMaterial({ color: 0xf7fbff }),
                 drl: new THREE.MeshBasicMaterial({ color: 0xffffff }),
@@ -2603,7 +2643,7 @@
             g.fillStyle = '#38bdf8'; g.font = 'bold 16px sans-serif'; g.fillText('26°C  ☀', 162, 76);
             g.fillStyle = '#64748b'; g.font = '10px sans-serif'; g.fillText('MAZDA CONNECT', 162, 98);
             const t = new THREE.CanvasTexture(c);
-            t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = THREE.SRGBColorSpace;
             return t;
         }
 
@@ -2709,13 +2749,17 @@
 
         // NPC 車輛組合體（流線日本現代小型車：金屬烤漆車身 + 流線座艙 + 反射車窗 + 鋁圈 + LED 頭尾燈 + 車牌），面向 +Z 行進方向
         function createNpcCar(bodyColorHex) {
+            // 升級版 NPC：不再是擠出側面 + 平面玻璃。車體仍用原本流線側面擠出（位置／尺寸不變，
+            // 不影響對向車出現位置與玩法），但車窗改成立體薄盒、車輪改成胎＋五輻鋁圈＋煞車碟，
+            // 並補上後視鏡、門把、保桿與鍍鉻飾條，遠看不再是紙片車。
             const group = new THREE.Group();
-            const bodyMat = new THREE.MeshPhysicalMaterial({ color: bodyColorHex, roughness: 0.28, metalness: 0.45, clearcoat: 0.85, clearcoatRoughness: 0.08 });
-            const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x101c28, roughness: 0.06, metalness: 0.85, clearcoat: 1.0 });
+            const bodyMat = new THREE.MeshPhysicalMaterial({ color: bodyColorHex, roughness: 0.22, metalness: 0.45, clearcoat: 0.85, clearcoatRoughness: 0.08, specularIntensity: 1.0, envMapIntensity: 1.2 });
+            const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x101c28, roughness: 0.04, metalness: 0.25, clearcoat: 1.0, envMapIntensity: 1.6 });
             const darkMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.85 });
             const rimMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.88 });
+            const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe8edf2, roughness: 0.12, metalness: 1.0, envMapIntensity: 1.4 });
 
-            // 流線型側面擠出車身（取代舊版雙盒塊）
+            // 流線型側面擠出車身（取代舊版雙盒塊）——輪廓與原本相同
             const prof = new THREE.Shape();
             prof.moveTo(2.15, 0.30); prof.lineTo(2.22, 0.56); prof.lineTo(2.08, 0.86);
             prof.lineTo(1.12, 0.98); prof.lineTo(0.45, 1.50); prof.lineTo(-1.05, 1.50);
@@ -2729,40 +2773,79 @@
             body.castShadow = true;
             group.add(body);
 
-            // 前擋、後擋與側窗
-            const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.56, 0.66), glassMat);
+            // 前擋、後擋與側窗：平面玻璃 → 0.02m 厚立體薄盒，有厚度與邊緣反光，不再穿模閃爍
+            const ws = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.66, 0.02), glassMat);
             ws.position.set(0, 1.25, 0.82); ws.rotation.x = -0.82;
             group.add(ws);
-            const rw = new THREE.Mesh(new THREE.PlaneGeometry(1.52, 0.56), glassMat);
+            const rw = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.56, 0.02), glassMat);
             rw.position.set(0, 1.26, -1.42); rw.rotation.set(0.86, Math.PI, 0);
             group.add(rw);
             [-1, 1].forEach((sd) => {
-                const sw = new THREE.Mesh(new THREE.PlaneGeometry(1.68, 0.40), glassMat);
+                const sw = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.40, 1.68), glassMat);
                 sw.position.set(sd * 0.945, 1.22, -0.32);
-                sw.rotation.y = sd > 0 ? Math.PI / 2 : -Math.PI / 2;
                 group.add(sw);
+                // B 柱：兩側窗之間的亮黑分隔，車窗不再是一整片
+                const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.42, 0.06), darkMat);
+                pillar.position.set(sd * 0.948, 1.22, -0.32);
+                group.add(pillar);
             });
 
-            // 水箱罩與前後下保桿
+            // 水箱罩與前後下保桿 + 鍍鉻飾條
             const grille = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.26, 0.06), darkMat);
             grille.position.set(0, 0.58, 2.24);
             group.add(grille);
+            const grilleTrim = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.03, 0.02), chromeMat);
+            grilleTrim.position.set(0, 0.72, 2.27);
+            group.add(grilleTrim);
+            const bumperF = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.14, 0.10), darkMat);
+            bumperF.position.set(0, 0.30, 2.18);
+            group.add(bumperF);
+            const bumperR = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.14, 0.10), darkMat);
+            bumperR.position.set(0, 0.30, -2.16);
+            group.add(bumperR);
 
-            // 四顆車輪（輪胎 + 銀色鋁圈蓋）
-            const wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.24, gfxSeg(24));
-            wheelGeo.rotateZ(Math.PI / 2);
-            const hubGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.255, gfxSeg(18));
+            // 後視鏡 + 車門把手
+            [-1, 1].forEach((sd) => {
+                const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.08, 0.14), bodyMat);
+                mirror.position.set(sd * 0.98, 1.12, 0.72);
+                group.add(mirror);
+                [0.30, -0.55].forEach((hz) => {
+                    const handle = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.03, 0.16), chromeMat);
+                    handle.position.set(sd * 0.95, 1.02, hz);
+                    group.add(handle);
+                });
+            });
+
+            // 四顆車輪：輪胎圓柱 + 五輻鋁圈 + 煞車碟（原本只有輪胎＋銀色圓蓋）
+            const tireGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.24, gfxSeg(24));
+            tireGeo.rotateZ(Math.PI / 2);
+            const hubGeo = new THREE.CylinderGeometry(0.13, 0.13, 0.25, gfxSeg(18));
             hubGeo.rotateZ(Math.PI / 2);
+            const discGeo = new THREE.CylinderGeometry(0.20, 0.20, 0.245, gfxSeg(18));
+            discGeo.rotateZ(Math.PI / 2);
+            const spokeGeo = new THREE.BoxGeometry(0.02, 0.30, 0.06); // 薄片輻條：長軸沿 Y，繞 X 軸旋轉成放射狀
             [[-0.86, 1.32], [0.86, 1.32], [-0.86, -1.32], [0.86, -1.32]].forEach(([wx, wz]) => {
-                const wheel = new THREE.Mesh(wheelGeo, darkMat);
+                const wheel = new THREE.Mesh(tireGeo, darkMat);
                 wheel.position.set(wx, 0.36, wz);
+                wheel.castShadow = true;
                 group.add(wheel);
+                const disc = new THREE.Mesh(discGeo, new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.34, metalness: 0.92 }));
+                disc.position.set(wx, 0.36, wz);
+                group.add(disc);
                 const hub = new THREE.Mesh(hubGeo, rimMat);
                 hub.position.set(wx, 0.36, wz);
                 group.add(hub);
+                for (let k = 0; k < 5; k++) {
+                    const spoke = new THREE.Mesh(spokeGeo, rimMat);
+                    const a = (k / 5) * Math.PI * 2;
+                    // 輻條貼在輪圈外側面（x 偏移 ±0.13），繞車輪軸（X 軸）旋轉
+                    spoke.position.set(wx + (wx > 0 ? 0.13 : -0.13), 0.36, wz);
+                    spoke.rotation.x = a;
+                    group.add(spoke);
+                }
             });
 
-            // LED 頭燈 + 紅色尾燈 + 前車牌
+            // LED 頭燈 + 紅色尾燈 + 前車牌（位置與原本相同）
             const headMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
             const tailMat = new THREE.MeshBasicMaterial({ color: 0xe11d48 });
             [-0.64, 0.64].forEach((lx) => {
@@ -2779,6 +2862,7 @@
 
             return group;
         }
+
 
 
         // 路口街景：人行道、路緣石、黃色導盲磚、排水格柵、白色日本護欄、自動販賣機、斑馬線、白實線
@@ -2888,7 +2972,7 @@
                 g.fillStyle = '#1e293b'; g.fillRect(86, 136, 30, 18);
                 g.fillStyle = '#0f172a'; g.fillRect(16, 154, 62, 26);
                 const t = new THREE.CanvasTexture(c);
-                t.encoding = THREE.sRGBEncoding;
+                t.colorSpace = THREE.SRGBColorSpace;
                 return t;
             };
             const vmRed = new THREE.MeshStandardMaterial({ map: makeVendingTex('#dc2626', 'DRINK 沖縄'), roughness: 0.35, metalness: 0.25 });
@@ -2966,7 +3050,7 @@
                 g.fillRect(x, y, 2 + gfxHash(i, 11, 99) * 5, 1.5);
             }
             const t = new THREE.CanvasTexture(c);
-            t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = THREE.SRGBColorSpace;
             return t;
         }
 
@@ -3008,7 +3092,7 @@
             const oceanTex = createOkinawaOceanTexture();
             const ocean = new THREE.Mesh(
                 new THREE.PlaneGeometry(520, 1000),
-                new THREE.MeshStandardMaterial({ color: 0xffffff, map: oceanTex, roughness: 0.16, metalness: 0.55 })
+                new THREE.MeshStandardMaterial({ color: 0xffffff, map: oceanTex, roughness: 0.07, metalness: 0.85, envMapIntensity: 1.5 }) // 升級版：粗糙度 0.16→0.07、金屬度 0.55→0.85，靠 Sky 環境貼圖拉出太陽反光帶
             );
             ocean.rotation.x = -Math.PI / 2;
             ocean.position.set(-372, 0.025, 0);
@@ -3053,7 +3137,7 @@
                 g.fillStyle = '#94a3b8'; g.fillRect(px, 64, pw, 4);
             }
             gfxWindowTex = new THREE.CanvasTexture(c);
-            gfxWindowTex.encoding = THREE.sRGBEncoding;
+            gfxWindowTex.colorSpace = THREE.SRGBColorSpace;
             gfxWindowTex.anisotropy = 4;
             return gfxWindowTex;
         }
@@ -3069,7 +3153,7 @@
             g.textAlign = 'center'; g.textBaseline = 'middle';
             g.fillText(text, 128, 34);
             const t = new THREE.CanvasTexture(c);
-            t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = THREE.SRGBColorSpace;
             return t;
         }
 
@@ -3114,7 +3198,7 @@
 
             const winMat = new THREE.MeshPhysicalMaterial({
                 color: 0xffffff, map: createBuildingWindowTexture(),
-                roughness: 0.12, metalness: 0.55, clearcoat: 0.85, clearcoatRoughness: 0.1
+                roughness: 0.06, metalness: 0.85, clearcoat: 0.85, clearcoatRoughness: 0.08, envMapIntensity: 1.4 // 升級版：更像真玻璃，倒映 Sky 藍天而非死板的 Canvas 藍
             });
             const railMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.45, metalness: 0.65 });
             const acMat = new THREE.MeshStandardMaterial({ color: 0xd8dce0, roughness: 0.65 });
@@ -3254,7 +3338,7 @@
                 }
             }
             const trunkTex = new THREE.CanvasTexture(tc);
-            trunkTex.encoding = THREE.sRGBEncoding;
+            trunkTex.colorSpace = THREE.SRGBColorSpace;
 
             // 2. 真實羽狀裂葉 Alpha 貼圖（中央葉軸 + 左右數十條細長尖銳羽狀小葉）
             const fc = document.createElement('canvas');
@@ -3282,7 +3366,7 @@
                 });
             }
             const frondTex = new THREE.CanvasTexture(fc);
-            frondTex.encoding = THREE.sRGBEncoding;
+            frondTex.colorSpace = THREE.SRGBColorSpace;
             frondTex.anisotropy = 4;
             return { trunkTex, frondTex };
         }
@@ -3390,7 +3474,7 @@
                 }
             }
             const t = new THREE.CanvasTexture(c);
-            t.encoding = THREE.sRGBEncoding;
+            t.colorSpace = THREE.SRGBColorSpace;
             t.anisotropy = 4;
             return t;
         }
@@ -3472,7 +3556,7 @@
                 wg.beginPath(); wg.moveTo(0, y); wg.lineTo(64, y + 24); wg.lineTo(64, y + 40); wg.lineTo(0, y + 16); wg.closePath(); wg.fill();
             }
             const warnTex = new THREE.CanvasTexture(warnC);
-            warnTex.encoding = THREE.sRGBEncoding;
+            warnTex.colorSpace = THREE.SRGBColorSpace;
             const warnGeo = new THREE.CylinderGeometry(0.166, 0.174, 1.35, 10);
 
             const ks = [20, 46, 72, 98, 124, 150];
@@ -4485,6 +4569,11 @@
             };
         });
 
+
+        // r170 模組化注意：type="module" 的函式不在全域，HTML 裡的 inline onclick
+        //（toggleScenarioDetails / selectScenario / toggleIndicator / toggleGuidanceLine /
+        // toggleCameraView / cycleExteriorView / resetExteriorView）會找不到，必須掛到 window。
+        Object.assign(window, { toggleScenarioDetails, selectScenario, toggleIndicator, toggleGuidanceLine, toggleCameraView, cycleExteriorView, resetExteriorView });
 
         // E2E 測試與除錯用唯讀窗口（不影響遊戲邏輯）
         window.__simDebug = {
