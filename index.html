@@ -4,6 +4,7 @@
      環境：Canvas 假 HDR → 官方 Sky + PMREM（可見天空仍保留原自訂積雲 Shader 天空球）
      玩法不動：關卡、號誌、駕駛物理、評分、HUD 邏輯與原本完全相同；CX-5 尺寸 4.55×1.84m、軸距 2.7m 不變。
      原始檔見 index.html；此檔未推上 GitHub，需 Roger 在 GitHub Pages 上手動實測後再決定是否合併。
+     P2 修正：陰影洗白降補光、路面/車漆 roughnessMap 移除、applyRealisticMaterials 不再覆蓋 envMapIntensity、NPC 輪輻與車窗合併降 mesh。
 -->
 <html lang="zh-TW">
 <head>
@@ -1339,6 +1340,8 @@ THREE.ColorManagement.enabled = true;
         }
 
         function setupGfxSkyAndEnvironment() {
+            // P2-4：Sky PMREM 只在 init3D 產生一次；已有就重用並返回，絕不每幀重算
+            if (gfxSkyEnvRT) { scene.environment = gfxSkyEnvRT.texture; return; }
             gfxSkyDome = new THREE.Mesh(new THREE.SphereGeometry(900, 36, 20), createSkyMaterial());
             gfxSkyDome.renderOrder = -1;
             gfxSkyDome.frustumCulled = false;
@@ -1403,10 +1406,16 @@ THREE.ColorManagement.enabled = true;
                     }
                     // 號誌燈、標誌、導引點等 MeshBasic 自發光外觀保留原色，不經 tone mapping 變灰
                     if (m.isMeshBasicMaterial || m.isSpriteMaterial) m.toneMapped = false;
-                    if (m.isMeshStandardMaterial) {
+                    // P2-2：不再覆蓋已明確設定的 envMapIntensity（車漆/路面/海洋/窗戶/內裝
+                    // 原本仔細設的值會被洗掉）。只有預設值 1.0 才補：亮面/金屬上限 0.9，漫反射 0.25。
+                    if (m.isMeshStandardMaterial && m.envMapIntensity === 1) {
                         const isGlossy = (m.clearcoat && m.clearcoat > 0.4) || (m.metalness || 0) >= 0.55;
-                        m.envMapIntensity = isGlossy ? 1.55 : ((m.metalness || 0) >= 0.25 ? 0.95 : 0.35);
+                        m.envMapIntensity = isGlossy ? 0.9 : 0.25;
                     }
+                    // bump/roughness 貼圖絕對保持線性，只有 .map 才用 sRGB；與 .map 共用同一張
+                    // 貼圖時以 .map 為準（例如輪胎/水箱罩），不另行改寫。
+                    if (m.bumpMap && m.bumpMap !== m.map) m.bumpMap.colorSpace = THREE.NoColorSpace;
+                    if (m.roughnessMap && m.roughnessMap !== m.map) m.roughnessMap.colorSpace = THREE.NoColorSpace;
                     m.userData.gfxDone = true;
                     m.needsUpdate = true;
                 });
@@ -1428,7 +1437,7 @@ THREE.ColorManagement.enabled = true;
                 // 背景與霧色 = 天空球地平線色（r170 ColorManagement 下 hex 會自動轉線性）
                 scene.background = new THREE.Color(GFX.skyHorizon);
                 // 柔和海島空氣透視霧，遠處建築與山巒自然淡入藍白晴空
-                scene.fog = new THREE.FogExp2(GFX.skyHorizon, 0.0038); // Sky 更亮，霧稍淡，遠山才不會被吃掉
+                scene.fog = new THREE.FogExp2(GFX.skyHorizon, 0.0044); // P2-1：霧密度降回 main 的 0.0044
 
                 const aspect = container.clientWidth / container.clientHeight;
                 camera = new THREE.PerspectiveCamera(getBaseFov(aspect), aspect, 0.1, 1000);
@@ -1438,23 +1447,24 @@ THREE.ColorManagement.enabled = true;
                 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, GFX.pixelRatioCap));
                 renderer.setSize(container.clientWidth, container.clientHeight);
                 renderer.shadowMap.enabled = true;
+                renderer.shadowMap.autoUpdate = true; // P2-1：防呆，確保陰影每幀更新
                 // 擬真渲染：sRGB 輸出 + ACES 電影色調 + 柔邊陰影
                 renderer.outputColorSpace = THREE.SRGBColorSpace;
                 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-                renderer.toneMappingExposure = 1.05; // r170 物理燈光 + Sky 環境光後重新校準
+                renderer.toneMappingExposure = 0.98; // P2-1：曝光降回 main 的 0.98
                 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
                 GFX.aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
                 clock = new THREE.Clock();
 
                 // Lighting：清澈天空藍 / 溫暖柏油草地反光半球光 + 微量環境補光
-                const hemiLight = new THREE.HemisphereLight(0xc2e2ff, 0x6b6f55, 0.85); // r170 物理燈光：半球光強度上調
+                const hemiLight = new THREE.HemisphereLight(0xc2e2ff, 0x6b6f55, 0.62); // P2-1：半球光降回 main 的 0.62
                 scene.add(hemiLight);
-                const ambientLight = new THREE.AmbientLight(0xfffaf0, 0.10);
+                const ambientLight = new THREE.AmbientLight(0xfffaf0, 0.08); // P2-1：環境補光降回 main 的 0.08
                 scene.add(ambientLight);
 
                 // 沖繩晴朗陽光：自然微暖色溫，陰影相機跟隨玩家車提供銳利柔邊陰影
-                const sunLight = new THREE.DirectionalLight(0xfff0d4, 3.2); // r170 物理燈光：沖繩正午陽光上調
+                const sunLight = new THREE.DirectionalLight(0xfff0d4, 2.85); // P2-1：陽光 3.2→2.85，不只加亮太陽來補陰影
                 sunLight.position.set(...GFX.sunOffset);
                 sunLight.castShadow = true;
                 sunLight.shadow.mapSize.set(GFX.shadowMapSize, GFX.shadowMapSize);
@@ -1467,12 +1477,14 @@ THREE.ColorManagement.enabled = true;
                 sunLight.shadow.bias = -0.00035;
                 sunLight.shadow.normalBias = 0.025;
                 sunLight.shadow.radius = 2.6;
+                // P2-1：r170 若支援 shadow.intensity 才設為 1（陰影不透明），不支援也不報錯
+                if ('intensity' in sunLight.shadow) sunLight.shadow.intensity = 1;
                 scene.add(sunLight);
                 scene.add(sunLight.target);
                 gfxSun = sunLight;
 
                 setupGfxSkyAndEnvironment();
-                scene.environmentIntensity = 0.85; // r170：環境光總強度，避免 Sky IBL 把車漆洗太亮
+                scene.environmentIntensity = 0.45; // P2-1：環境光總強度 0.85→0.45，陰影對比不再被補光吃掉
 
                 // Dynamically build textures
                 stopTextTexture = createStopTextTexture();
@@ -1480,6 +1492,16 @@ THREE.ColorManagement.enabled = true;
 
                 buildEnvironment();
                 applyRealisticMaterials(scene);
+                // P2-1：防呆重申陰影旗標——applyRealisticMaterials 跑完後，地面/路面一定接陰影，
+                // 玩家車/NPC/行人一定投射陰影（PlaneGeometry 只接不投；gfxSkip 的天空球除外）。
+                scene.traverse((obj) => {
+                    if (!obj.isMesh || obj.userData.gfxSkip) return;
+                    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+                    const isStd = mats.some((m) => m && (m.isMeshStandardMaterial || m.isMeshPhysicalMaterial));
+                    if (!isStd) return;
+                    obj.receiveShadow = true;
+                    if (obj.geometry && obj.geometry.type !== 'PlaneGeometry' && !obj.userData.gfxNoCast) obj.castShadow = true;
+                });
                 isInitialized = true;
                 return true;
             } catch (e) {
@@ -1512,11 +1534,12 @@ THREE.ColorManagement.enabled = true;
             // N-S Road & E-W Road planes
             // 柏油路面：高擬真骨料顆粒 + bump + 微粗糙反光（每 5m 一個 tile）
             const makeRoadMat = (rx, ry) => new THREE.MeshStandardMaterial({
-                color: 0xffffff, roughness: 0.78, metalness: 0.0,
+                color: 0xffffff, roughness: 0.86, metalness: 0.04,
                 map: gfxRepeat(tex.asphalt, rx, ry),
-                bumpMap: gfxRepeat(tex.asphaltBump, rx, ry), bumpScale: 0.022,
-                roughnessMap: gfxRepeat(tex.asphaltBump, rx, ry), // 升級版：同一張骨料圖當粗糙度變化，陽光下路面明暗不再均勻死板
-                envMapIntensity: 0.5, // 柏油微反光，保留一點天空反射但不變鏡面
+                bumpMap: gfxRepeat(tex.asphaltBump, rx, ry), bumpScale: 0.018,
+                // P2-2：移除 roughnessMap——asphaltBump 像素值約 54/255≈0.21，
+                // roughness 0.78 × 0.21 ≈ 0.16 會把柏油變鏡面。只留 bump 做顆粒感。
+                envMapIntensity: 0.15, // 柏油幾乎不反光，只留一點環境光
                 polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
             });
 
@@ -1645,29 +1668,41 @@ THREE.ColorManagement.enabled = true;
             bag.position.set(0, 1.10, -0.16);
             group.add(bag);
             // 升級版（視覺 only）：鴨舌帽 + 背包肩帶，行人不再是光頭圓柱人
-            const cap = new THREE.Mesh(new THREE.SphereGeometry(0.15, gfxSeg(16), gfxSeg(10), 0, Math.PI * 2, 0, Math.PI * 0.52), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.85 }));
-            cap.position.set(0, 1.57, 0);
+            // P2-4：帽子與帽簷共用同一材質、合併成一個 geometry（1 個 mesh，原本 2 個）
+            const capMat = new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.85 });
+            const cap = new THREE.Mesh(gfxMerge([
+                gfxPart(new THREE.SphereGeometry(0.15, gfxSeg(16), gfxSeg(10), 0, Math.PI * 2, 0, Math.PI * 0.52), 0, 1.57, 0),
+                gfxPart(new THREE.BoxGeometry(0.16, 0.015, 0.10), 0, 1.60, 0.14)
+            ]), capMat);
+            cap.userData.gfxNoCast = true;
             group.add(cap);
-            const brim = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 0.10), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.85 }));
-            brim.position.set(0, 1.60, 0.14);
-            group.add(brim);
             const strap = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.52, 0.02), bagMat);
             strap.position.set(0.12, 1.10, 0.13);
             strap.rotation.z = 0.18;
+            strap.userData.gfxNoCast = true;
             group.add(strap);
 
             [-0.10, 0.10].forEach((lx) => {
                 const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.062, 0.72, gfxSeg(14)), pantsMat);
                 leg.position.set(lx, 0.42, 0);
+                leg.userData.gfxNoCast = true;
                 group.add(leg);
                 const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.09, 0.22), shoeMat);
                 shoe.position.set(lx, 0.045, 0.04);
+                shoe.userData.gfxNoCast = true;
                 group.add(shoe);
-                const sole = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.02, 0.23), new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.9 }));
-                sole.position.set(lx, 0.01, 0.04);
-                group.add(sole);
             });
+            // P2-4：兩隻鞋底共用同一 geometry 與材質、合併成一個 mesh（1 個，原本 2 個）
+            const soleMat = new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.9 });
+            const soles = new THREE.Mesh(gfxMerge([
+                gfxPart(new THREE.BoxGeometry(0.115, 0.02, 0.23), -0.10, 0.01, 0.04),
+                gfxPart(new THREE.BoxGeometry(0.115, 0.02, 0.23), 0.10, 0.01, 0.04)
+            ]), soleMat);
+            soles.userData.gfxNoCast = true;
+            group.add(soles);
 
+            // P2-4：行人只有軀幹投射陰影，其他小零件不投射，省陰影渲染
+            group.traverse((o) => { if (o.isMesh && o !== torso) o.userData.gfxNoCast = true; });
             return group;
         }
 
@@ -2061,45 +2096,21 @@ THREE.ColorManagement.enabled = true;
             return t;
         }
 
-        // 車漆粗糙度變化貼圖（升級版）：128px 程序化雜訊，粗糙度在 0.16~0.28 間微變，
-        // 模擬真實烤漆的橘皮紋與金屬片不均；只做 roughnessMap，不動原本的 Flop 雙層色。
-        let cx5PaintRoughTex = null;
-        function cx5PaintRoughTexture() {
-            if (cx5PaintRoughTex) return cx5PaintRoughTex;
-            const c = document.createElement('canvas');
-            c.width = c.height = 128;
-            const g = c.getContext('2d');
-            const img = g.createImageData(128, 128);
-            for (let y = 0; y < 128; y++) {
-                for (let x = 0; x < 128; x++) {
-                    const n = gfxFbm(x, y, 128, [4, 8, 16, 32], 7);
-                    const flake = gfxHash(x, y, 5) > 0.992 ? 26 : 0; // 極少量金屬片亮點
-                    const v = Math.max(0, Math.min(255, Math.round(52 + (n - 0.5) * 46 + flake)));
-                    const i = (y * 128 + x) * 4;
-                    img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v; img.data[i + 3] = 255;
-                }
-            }
-            g.putImageData(img, 0, 0);
-            const t = new THREE.CanvasTexture(c);
-            t.wrapS = t.wrapT = THREE.RepeatWrapping;
-            t.colorSpace = THREE.NoColorSpace; // 粗糙度貼圖保持線性
-            cx5PaintRoughTex = t;
-            return t;
-        }
+        // P2-3：車漆 roughnessMap 已移除——像素值約 52/255≈0.20，乘上 roughness 0.20 後
+        // 有效粗糙度只剩約 0.04，變成鏡面、環境反射壓過魂動紅。改回均勻粗糙度。
 
         // 魂動紅 46V 雙層金屬烤漆材質（深邃飽和寶石鮮紅 + 高亮清漆 + 溫潤酒紅陰影 Flop，絕不偏粉）
-        // r170 遷移：reflectivity 已移除，改用 specularIntensity / ior；roughnessMap 增加橘皮微變。
+        // r170 遷移：reflectivity 已移除，改用 specularIntensity / ior；roughnessMap 已於 P2-3 移除，改回均勻粗糙度。
         function createSoulRedPaintMat(extraOpts) {
             const mat = new THREE.MeshPhysicalMaterial(Object.assign({
                 color: 0x8c0912,
                 metalness: 0.62,
-                roughness: 0.20,
-                roughnessMap: cx5PaintRoughTexture(),
+                roughness: 0.22,
                 clearcoat: 1.0,
-                clearcoatRoughness: 0.045,
+                clearcoatRoughness: 0.08,
                 specularIntensity: 1.0,
                 ior: 1.5,
-                envMapIntensity: 1.25
+                envMapIntensity: 0.85
             }, extraOpts || {}));
             mat.onBeforeCompile = (shader) => {
                 shader.fragmentShader = shader.fragmentShader.replace(
@@ -2109,10 +2120,10 @@ THREE.ColorManagement.enabled = true;
                         vec3 vd = normalize(vViewPosition);
                         float ndv = clamp(abs(dot(normalize(normal), vd)), 0.0, 1.0);
                         // 魂動紅 46V 真實雙層光影：正面濃郁寶石鮮紅，斜角沉降深酒紅
-                        vec3 flop = mix(vec3(0.48, 0.04, 0.07), vec3(1.24, 0.88, 0.86), pow(ndv, 0.58));
+                        vec3 flop = mix(vec3(0.48, 0.04, 0.07), vec3(1.08, 0.62, 0.60), pow(ndv, 0.58)); // P2-3：亮端 (1.24,0.88,0.86)→(1.08,0.62,0.60)，避免在較亮 Sky 下過曝偏粉
                         gl_FragColor.rgb *= flop;
                         // 曲面切線清漆紅寶石高光微提
-                        gl_FragColor.rgb += vec3(0.22, 0.02, 0.03) * pow(1.0 - ndv, 3.0) * 0.25;
+                        gl_FragColor.rgb += vec3(0.15, 0.02, 0.03) * pow(1.0 - ndv, 3.0) * 0.25; // P2-3：附加高光 0.22→0.15
                     }
                     #include <dithering_fragment>
                     `
@@ -2145,16 +2156,16 @@ THREE.ColorManagement.enabled = true;
             return {
                 paint: createSoulRedPaintMat(),
                 hoodPaint: createSoulRedPaintMat({ roughness: 0.24, clearcoatRoughness: 0.06 }),
-                interior: new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.08 }),
-                leather: new THREE.MeshStandardMaterial({ color: 0x1d2026, roughness: 0.72, metalness: 0.05 }),
+                interior: new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.08, envMapIntensity: 0.15 }), // P2-2：內裝不再被環境光洗灰
+                leather: new THREE.MeshStandardMaterial({ color: 0x1d2026, roughness: 0.72, metalness: 0.05, envMapIntensity: 0.15 }), // P2-2
                 pianoBlack: new THREE.MeshPhysicalMaterial({ color: 0x0b0d11, roughness: 0.08, metalness: 0.2, clearcoat: 0.9, clearcoatRoughness: 0.08 }),
-                cladding: new THREE.MeshStandardMaterial({ color: 0x191b1f, roughness: 0.82, metalness: 0.05, side: THREE.DoubleSide }),
+                cladding: new THREE.MeshStandardMaterial({ color: 0x191b1f, roughness: 0.82, metalness: 0.05, side: THREE.DoubleSide, envMapIntensity: 0.15 }), // P2-2
                 chrome: new THREE.MeshStandardMaterial({ color: 0xe8edf2, roughness: 0.11, metalness: 1.0 }),
                 satinSilver: new THREE.MeshStandardMaterial({ color: 0xc2c8d0, roughness: 0.26, metalness: 0.88 }),
                 alloyDark: new THREE.MeshStandardMaterial({ color: 0x262a31, roughness: 0.28, metalness: 0.85 }),
                 brakeDisc: new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.34, metalness: 0.92 }),
                 caliper: new THREE.MeshStandardMaterial({ color: 0x525862, roughness: 0.4, metalness: 0.7 }),
-                glass: new THREE.MeshPhysicalMaterial({ color: 0x0e1a26, roughness: 0.03, metalness: 0.25, clearcoat: 1.0, clearcoatRoughness: 0.02, specularIntensity: 1.2, ior: 1.52, envMapIntensity: 1.8, side: THREE.DoubleSide }), // 升級版：金屬度 0.82→0.25（玻璃不是金屬），靠 Sky 環境反射呈現透光感；不用 transmission，避免看到空心車體
+                glass: new THREE.MeshPhysicalMaterial({ color: 0x0e1a26, roughness: 0.03, metalness: 0.25, clearcoat: 1.0, clearcoatRoughness: 0.02, specularIntensity: 1.2, ior: 1.52, envMapIntensity: 1.0, side: THREE.DoubleSide }), // P2-3：玻璃 envMapIntensity 1.8→1.0；不用 transmission，避免看到空心車體
                 tire: new THREE.MeshStandardMaterial({ color: 0x1a1c20, roughness: 0.88, map: cx5TireTexture(), bumpMap: cx5TireTexture(), bumpScale: 0.008 }),
                 led: new THREE.MeshBasicMaterial({ color: 0xf7fbff }),
                 drl: new THREE.MeshBasicMaterial({ color: 0xffffff }),
@@ -2754,7 +2765,7 @@ THREE.ColorManagement.enabled = true;
             // 並補上後視鏡、門把、保桿與鍍鉻飾條，遠看不再是紙片車。
             const group = new THREE.Group();
             const bodyMat = new THREE.MeshPhysicalMaterial({ color: bodyColorHex, roughness: 0.22, metalness: 0.45, clearcoat: 0.85, clearcoatRoughness: 0.08, specularIntensity: 1.0, envMapIntensity: 1.2 });
-            const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x101c28, roughness: 0.04, metalness: 0.25, clearcoat: 1.0, envMapIntensity: 1.6 });
+            const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x101c28, roughness: 0.04, metalness: 0.25, clearcoat: 1.0, envMapIntensity: 1.0 }); // P2-3：NPC 玻璃 1.6→1.0，與主車玻璃一致
             const darkMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.85 });
             const rimMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.88 });
             const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe8edf2, roughness: 0.12, metalness: 1.0, envMapIntensity: 1.4 });
@@ -2774,47 +2785,48 @@ THREE.ColorManagement.enabled = true;
             group.add(body);
 
             // 前擋、後擋與側窗：平面玻璃 → 0.02m 厚立體薄盒，有厚度與邊緣反光，不再穿模閃爍
-            const ws = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.66, 0.02), glassMat);
-            ws.position.set(0, 1.25, 0.82); ws.rotation.x = -0.82;
-            group.add(ws);
-            const rw = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.56, 0.02), glassMat);
-            rw.position.set(0, 1.26, -1.42); rw.rotation.set(0.86, Math.PI, 0);
-            group.add(rw);
-            [-1, 1].forEach((sd) => {
-                const sw = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.40, 1.68), glassMat);
-                sw.position.set(sd * 0.945, 1.22, -0.32);
-                group.add(sw);
-                // B 柱：兩側窗之間的亮黑分隔，車窗不再是一整片
-                const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.42, 0.06), darkMat);
-                pillar.position.set(sd * 0.948, 1.22, -0.32);
-                group.add(pillar);
-            });
+            // P2-4：四片車窗合併成一個 geometry（1 個 mesh，原本 4 個）；兩根 B 柱合併成一個（1 個，原本 2 個）
+            const npcGlassGeo = gfxMerge([
+                gfxPart(new THREE.BoxGeometry(1.56, 0.66, 0.02), 0, 1.25, 0.82, -0.82, 0, 0),
+                gfxPart(new THREE.BoxGeometry(1.52, 0.56, 0.02), 0, 1.26, -1.42, 0.86, Math.PI, 0),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.40, 1.68), -0.945, 1.22, -0.32),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.40, 1.68), 0.945, 1.22, -0.32)
+            ]);
+            const npcGlass = new THREE.Mesh(npcGlassGeo, glassMat);
+            npcGlass.userData.gfxNoCast = true;
+            group.add(npcGlass);
+            const npcPillarGeo = gfxMerge([
+                gfxPart(new THREE.BoxGeometry(0.024, 0.42, 0.06), -0.948, 1.22, -0.32),
+                gfxPart(new THREE.BoxGeometry(0.024, 0.42, 0.06), 0.948, 1.22, -0.32)
+            ]);
+            const npcPillars = new THREE.Mesh(npcPillarGeo, darkMat);
+            npcPillars.userData.gfxNoCast = true;
+            group.add(npcPillars);
 
             // 水箱罩與前後下保桿 + 鍍鉻飾條
-            const grille = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.26, 0.06), darkMat);
-            grille.position.set(0, 0.58, 2.24);
-            group.add(grille);
-            const grilleTrim = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.03, 0.02), chromeMat);
-            grilleTrim.position.set(0, 0.72, 2.27);
-            group.add(grilleTrim);
-            const bumperF = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.14, 0.10), darkMat);
-            bumperF.position.set(0, 0.30, 2.18);
-            group.add(bumperF);
-            const bumperR = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.14, 0.10), darkMat);
-            bumperR.position.set(0, 0.30, -2.16);
-            group.add(bumperR);
-
-            // 後視鏡 + 車門把手
-            [-1, 1].forEach((sd) => {
-                const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.08, 0.14), bodyMat);
-                mirror.position.set(sd * 0.98, 1.12, 0.72);
-                group.add(mirror);
-                [0.30, -0.55].forEach((hz) => {
-                    const handle = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.03, 0.16), chromeMat);
-                    handle.position.set(sd * 0.95, 1.02, hz);
-                    group.add(handle);
-                });
-            });
+            // P2-4：按材質合併——深色件（水箱罩+前後保桿）3→1、鍍鉻件（飾條+4 門把）5→1、後視鏡 2→1，共省 7 個 mesh
+            const npcDarkTrim = new THREE.Mesh(gfxMerge([
+                gfxPart(new THREE.BoxGeometry(0.95, 0.26, 0.06), 0, 0.58, 2.24),
+                gfxPart(new THREE.BoxGeometry(1.78, 0.14, 0.10), 0, 0.30, 2.18),
+                gfxPart(new THREE.BoxGeometry(1.78, 0.14, 0.10), 0, 0.30, -2.16)
+            ]), darkMat);
+            npcDarkTrim.userData.gfxNoCast = true;
+            group.add(npcDarkTrim);
+            const npcChromeTrim = new THREE.Mesh(gfxMerge([
+                gfxPart(new THREE.BoxGeometry(0.98, 0.03, 0.02), 0, 0.72, 2.27),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.03, 0.16), -0.95, 1.02, 0.30),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.03, 0.16), -0.95, 1.02, -0.55),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.03, 0.16), 0.95, 1.02, 0.30),
+                gfxPart(new THREE.BoxGeometry(0.02, 0.03, 0.16), 0.95, 1.02, -0.55)
+            ]), chromeMat);
+            npcChromeTrim.userData.gfxNoCast = true;
+            group.add(npcChromeTrim);
+            const npcMirrors = new THREE.Mesh(gfxMerge([
+                gfxPart(new THREE.BoxGeometry(0.10, 0.08, 0.14), -0.98, 1.12, 0.72),
+                gfxPart(new THREE.BoxGeometry(0.10, 0.08, 0.14), 0.98, 1.12, 0.72)
+            ]), bodyMat);
+            npcMirrors.userData.gfxNoCast = true;
+            group.add(npcMirrors);
 
             // 四顆車輪：輪胎圓柱 + 五輻鋁圈 + 煞車碟（原本只有輪胎＋銀色圓蓋）
             const tireGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.24, gfxSeg(24));
@@ -2824,25 +2836,28 @@ THREE.ColorManagement.enabled = true;
             const discGeo = new THREE.CylinderGeometry(0.20, 0.20, 0.245, gfxSeg(18));
             discGeo.rotateZ(Math.PI / 2);
             const spokeGeo = new THREE.BoxGeometry(0.02, 0.30, 0.06); // 薄片輻條：長軸沿 Y，繞 X 軸旋轉成放射狀
+            // P2-4：五根輻條合併成一個 geometry，每輪 1 個 mesh（原本 5 個），四輪共省 16 個 mesh
+            const spokeGeoMerged = gfxMerge([0, 1, 2, 3, 4].map((k) => gfxPart(spokeGeo, 0, 0, 0, (k / 5) * Math.PI * 2, 0, 0)));
+            const npcDiscMat = new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.34, metalness: 0.92 }); // P2-4：四輪共用同一煞車碟材質
             [[-0.86, 1.32], [0.86, 1.32], [-0.86, -1.32], [0.86, -1.32]].forEach(([wx, wz]) => {
                 const wheel = new THREE.Mesh(tireGeo, darkMat);
                 wheel.position.set(wx, 0.36, wz);
                 wheel.castShadow = true;
+                wheel.userData.gfxKeepCast = true; // P2-4：輪胎是 NPC 僅有的投射陰影件之一，合併後重申時保留
                 group.add(wheel);
-                const disc = new THREE.Mesh(discGeo, new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.34, metalness: 0.92 }));
+                const disc = new THREE.Mesh(discGeo, npcDiscMat);
                 disc.position.set(wx, 0.36, wz);
+                disc.userData.gfxNoCast = true;
                 group.add(disc);
                 const hub = new THREE.Mesh(hubGeo, rimMat);
                 hub.position.set(wx, 0.36, wz);
+                hub.userData.gfxNoCast = true;
                 group.add(hub);
-                for (let k = 0; k < 5; k++) {
-                    const spoke = new THREE.Mesh(spokeGeo, rimMat);
-                    const a = (k / 5) * Math.PI * 2;
-                    // 輻條貼在輪圈外側面（x 偏移 ±0.13），繞車輪軸（X 軸）旋轉
-                    spoke.position.set(wx + (wx > 0 ? 0.13 : -0.13), 0.36, wz);
-                    spoke.rotation.x = a;
-                    group.add(spoke);
-                }
+                // 輻條貼在輪圈外側面（x 偏移 ±0.13）
+                const spokes = new THREE.Mesh(spokeGeoMerged, rimMat);
+                spokes.position.set(wx + (wx > 0 ? 0.13 : -0.13), 0.36, wz);
+                spokes.userData.gfxNoCast = true;
+                group.add(spokes);
             });
 
             // LED 頭燈 + 紅色尾燈 + 前車牌（位置與原本相同）
@@ -2860,6 +2875,8 @@ THREE.ColorManagement.enabled = true;
             plate.position.set(0, 0.42, 2.26);
             group.add(plate);
 
+            // P2-4：NPC 只有車身與輪胎投射陰影，其他小零件不投射，省陰影渲染
+            group.traverse((o) => { if (o.isMesh && o !== body && !o.userData.gfxKeepCast) o.userData.gfxNoCast = true; });
             return group;
         }
 
@@ -3092,7 +3109,7 @@ THREE.ColorManagement.enabled = true;
             const oceanTex = createOkinawaOceanTexture();
             const ocean = new THREE.Mesh(
                 new THREE.PlaneGeometry(520, 1000),
-                new THREE.MeshStandardMaterial({ color: 0xffffff, map: oceanTex, roughness: 0.07, metalness: 0.85, envMapIntensity: 1.5 }) // 升級版：粗糙度 0.16→0.07、金屬度 0.55→0.85，靠 Sky 環境貼圖拉出太陽反光帶
+                new THREE.MeshStandardMaterial({ color: 0xffffff, map: oceanTex, roughness: 0.14, metalness: 0.60, envMapIntensity: 0.8 }) // P2-2：粗糙度 0.07→0.14、金屬度 0.85→0.60、envMapIntensity 1.5→0.8，太陽反光帶保留但不再整片鏡面
             );
             ocean.rotation.x = -Math.PI / 2;
             ocean.position.set(-372, 0.025, 0);
@@ -3198,7 +3215,7 @@ THREE.ColorManagement.enabled = true;
 
             const winMat = new THREE.MeshPhysicalMaterial({
                 color: 0xffffff, map: createBuildingWindowTexture(),
-                roughness: 0.06, metalness: 0.85, clearcoat: 0.85, clearcoatRoughness: 0.08, envMapIntensity: 1.4 // 升級版：更像真玻璃，倒映 Sky 藍天而非死板的 Canvas 藍
+                roughness: 0.12, metalness: 0.55, clearcoat: 0.85, clearcoatRoughness: 0.08, envMapIntensity: 0.85 // P2-2：粗糙度 0.06→0.12、金屬度 0.85→0.55、envMapIntensity 1.4→0.85
             });
             const railMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.45, metalness: 0.65 });
             const acMat = new THREE.MeshStandardMaterial({ color: 0xd8dce0, roughness: 0.65 });
